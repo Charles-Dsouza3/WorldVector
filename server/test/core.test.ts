@@ -1,0 +1,412 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { distanceKm, newest, parseBounds, SpatialIndex } from "../src/geo.js";
+import { firmsRows, weatherAt } from "../src/environment.js";
+import { PollFeed, upstream } from "../src/providers.js";
+import { Tracking } from "../src/tracking.js";
+import { toolArguments, handleCommand } from "../src/agent.js";
+import { AircraftSource } from "../src/aircraft.js";
+import { calculateRoadRoute } from "../src/routing.js";
+import { readPlaceInput, searchPlaces } from "../src/places.js";
+import { Intelligence } from "../src/intelligence.js";
+import type { Entity } from "../src/types.js";
+import { satelliteQuery } from "../src/orbits.js";
+import { inRegion } from "../src/regions.js";
+
+afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
+
+it("indexes viewport boundaries across the antimeridian", () => {
+  const index = new SpatialIndex([{ lat: 2, lon: 179 }, { lat: 2, lon: -178 }, { lat: 2, lon: 5 }]);
+  expect(index.query(parseBounds("170,0,-170,5"))).toHaveLength(2);
+  expect(() => parseBounds(["", 0, 1, 2])).toThrow();
+  expect(() => parseBounds("0,90,5,-90")).toThrow();
+  expect(distanceKm({ lat: 0, lon: 179 }, { lat: 0, lon: -179 })).toBeCloseTo(222.39, 2);
+  expect(newest([{ id: "a", ts: 3 }, { id: "a", ts: 2 }])).toEqual([{ id: "a", ts: 3 }]);
+});
+
+it("normalizes FIRMS timestamps and drops invalid and repeated detections", () => {
+  const header = "latitude,longitude,acq_date,acq_time,confidence";
+  const detection = "12.4,-18.5,2026-12-08,0030,h";
+  const rows = firmsRows([header, detection, detection, "95,3,2026-12-08,1200,n"].join("\n"));
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({ ts: Date.parse("2026-12-08T00:30Z"), freshness: "delayed", source: "NASA FIRMS" });
+  expect(() => firmsRows("Invalid key")).toThrow();
+});
+
+it("backs off a failed provider and keeps its last valid rows", async () => {
+  vi.useFakeTimers();
+  const load = vi.fn<() => Promise<number[]>>().mockResolvedValueOnce([1]).mockRejectedValue(new Error("offline"));
+  const feed = new PollFeed("test adapter", 1000, load);
+  feed.start();
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(feed.rows).toEqual([1]);
+  expect(feed.status.ok).toBe(false);
+  await vi.advanceTimersByTimeAsync(1999);
+  expect(load).toHaveBeenCalledTimes(2);
+  feed.stop();
+});
+
+it("honors upstream Retry-After", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 429, headers: { "Retry-After": "30" } })));
+  await expect(upstream("https://example.invalid")).rejects.toMatchObject({ status: 429, retryMs: 30000 });
+});
+
+it("switches from rate-limited OpenSky to normalized regional ADS-B", async () => {
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => String(url).includes("opensky-network.org")
+    ? new Response(null, { status: 429, headers: { "Retry-After": "60" } })
+    : Response.json({ ac: [
+      { hex: "ABC123", lat: 10, lon: 20, alt_baro: 10000, gs: 200, squawk: "7700", seen: 2 },
+      { hex: "abc123", lat: 10, lon: 30, seen: 20 },
+      { hex: "fffaaa", lat: 90.1, lon: 30, seen: 0 },
+    ] })));
+  const source = new AircraftSource(30000, "10,20,100", {});
+  await new Promise<void>(resolve => source.start(resolve));
+  source.stop();
+  expect(source.providers.OpenSky.ok).toBe(false);
+  expect(source.providers["ADSB.lol"].ok).toBe(true);
+  expect(source.entities).toHaveLength(1);
+  expect(source.entities[0]).toMatchObject({ id: "ac:abc123", lon: 20, alt: 3048, meta: { squawk: "7700" } });
+});
+
+it("distinguishes rejected OpenSky OAuth credentials from a regional coverage gap", async () => {
+  const request = vi.fn(async (url: string) => url.includes("/protocol/openid-connect/token")
+    ? Response.json({ error: "unauthorized_client" }, { status: 401 })
+    : Response.json({ ac: [] }));
+  vi.stubGlobal("fetch", request);
+  const source = new AircraftSource(30_000, "10,20,100", { OPENSKY_CLIENT_ID: "test", OPENSKY_CLIENT_SECRET: "fixture" });
+  await new Promise<void>(resolve => source.start(resolve));
+  source.stop();
+  expect(source.providers.OpenSky.note).toContain("OAuth rejected the API client (HTTP 401)");
+  expect(source.providers["ADSB.lol"].ok).toBe(true);
+  expect(request).toHaveBeenCalledTimes(2);
+});
+
+it("labels Open-Meteo current values and hourly estimates as model forecasts", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({
+    current: { time: "2026-12-08T00:00", temperature_2m: 10 },
+    hourly: { time: ["2026-12-08T01:00"], temperature_2m: [11] },
+  })));
+  const result = await weatherAt(11.12, 22.24);
+  expect(result.current).toMatchObject({ lat: 11.1, lon: 22.2, freshness: "forecast", details: { temperature_2m: 10 } });
+  expect(result.hourly[0].details?.temperature_2m).toBe(11);
+});
+
+it("preserves travel modes and parses Valhalla alternate trips", async () => {
+  const trip = { summary: { length: 12, time: 1200 }, legs: [{ shape: "??AA", maneuvers: [{ instruction: "Continue" }] }] };
+  const fetcher = vi.fn(async (_url: string) => Response.json({ trip, alternates: [{ trip: { ...trip, summary: { length: 14, time: 1500 } } }, {}] }));
+  vi.stubGlobal("fetch", fetcher);
+  const route = await calculateRoadRoute("10,20", "11,21", "bicycle");
+  expect(route.alternatives).toHaveLength(1);
+  expect(route.alternatives[0].distanceKm).toBe(14);
+  expect(JSON.parse(new URL(fetcher.mock.calls[0][0]).searchParams.get("json")!)).toMatchObject({ costing: "bicycle", alternates: 2 });
+});
+
+it("resolves area suggestions and validates selected coordinates", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ features: [
+    { properties: { name: "Bandra West", city: "Mumbai" }, geometry: { coordinates: [72.83, 19.06] } },
+    { properties: { name: "Invalid" }, geometry: { coordinates: [72, 95] } },
+  ] })));
+  expect(await searchPlaces("Bandra Wes")).toEqual([{ label: "Bandra West", detail: "Mumbai", lat: 19.06, lon: 72.83 }]);
+  expect(readPlaceInput({ label: "A", lat: 95, lon: 0 })).toBeUndefined();
+  expect(readPlaceInput({ label: "B", lat: 19.06, lon: 72.83, extra: true })).toEqual({ label: "B", lat: 19.06, lon: 72.83 });
+});
+
+it("uses the pedestrian fallback for a walk beyond the public Valhalla limit", async () => {
+  const fetcher = vi.fn(async (_url: string) => Response.json({ routes: [{
+    distance: 178419, duration: 122000, geometry: { coordinates: [[72.8777, 19.076], [73.8567, 18.5204]] },
+  }] }));
+  vi.stubGlobal("fetch", fetcher);
+  const route = await calculateRoadRoute("19.076,72.8777", "18.5204,73.8567", "walking");
+  expect(fetcher.mock.calls[0][0]).toContain("/routed-foot/");
+  expect(route).toMatchObject({ mode: "walking", distanceKm: 178.419, geometry: [[19.076, 72.8777], [18.5204, 73.8567]] });
+});
+
+it("labels direct airport geometry as an estimate", async () => {
+  const route = await calculateRoadRoute("BOM", "DEL", "airplane");
+  expect(route).toMatchObject({ estimated: true, mode: "airplane", label: "BOM → DEL" });
+  expect(route.geometry.length).toBeGreaterThan(2);
+  expect(route.distanceKm).toBeGreaterThan(1000);
+});
+
+it("filters viewport subscriptions by enabled layer and rejects stale or duplicate positions", () => {
+  const now = Date.now();
+  const intel = new Intelligence();
+  const row = { id: "ac:abc123", name: "Sample", type: "aircraft" as const, lat: 0, lon: 178, alt: 4000,
+    speed: 100, heading: 90, ts: now, meta: { source: "Fixture" } };
+  intel.refresh([row, { ...row, ts: now - 2000 }, { ...row, id: "ac:abc124", ts: now - 130_000 }], now);
+  const bounds = parseBounds("170,-10,-170,10");
+  expect(intel.entities(bounds, new Set(["aircraft"]))).toEqual([row]);
+  expect(intel.entities(bounds, new Set(["ships"]))).toEqual([]);
+  expect(intel.entities(parseBounds("-5,-5,5,5"))).toEqual([]);
+});
+
+describe("history and alerts", () => {
+  const makeAircraft = (ts: number, lon = 0) => ({
+    id: "ac:abcd12", name: "Test aircraft", type: "aircraft" as const, lat: 0, lon, alt: 9000, heading: 90, speed: 200, ts,
+    meta: { source: "Test adapter", squawk: "7700" },
+  });
+  const record = () => {
+    const now = Date.now();
+    const first = makeAircraft(now - 40000);
+    return { first, next: makeAircraft(now, 2), now };
+  };
+
+  it("samples trails, deduplicates squawks and records geofence changes", async () => {
+    const { first, next, now } = record();
+    const tracking = new Tracking(undefined, "test=-1,-1,1,1");
+    tracking.capture([first], []);
+    tracking.capture([next], []);
+    tracking.capture([next], []);
+    expect((await tracking.trail(first.id, now - 60000, now)).points).toHaveLength(2);
+    const alerts = tracking.list(true);
+    expect(alerts.filter(a => a.title.includes("squawk"))).toHaveLength(1);
+    expect(alerts.some(a => a.title.includes("exited test"))).toBe(true);
+    expect(alerts.some(a => a.title.includes("possible position anomaly"))).toBe(true);
+    expect(tracking.acknowledge(alerts[0].id)?.acknowledgedAt).toBeGreaterThan(0);
+  });
+
+  it.skipIf(!process.env.TEST_DATABASE_URL)("commits positions to PostgreSQL and reads them after restart", async () => {
+    const { first, next, now } = record();
+    const writer = new Tracking(process.env.TEST_DATABASE_URL);
+    const reader = new Tracking(process.env.TEST_DATABASE_URL);
+    try {
+      await writer.start();
+      writer.capture([first], [{ id: "test:quake", ts: now, lat: 0, lon: 1, name: "Fixture earthquake",
+        layer: "earthquakes", source: "Fixture", freshness: "observation", details: { magnitude: 5 } }]);
+      await vi.waitFor(async () => expect((await reader.trail(first.id, first.ts, first.ts)).points).toHaveLength(1));
+      await vi.waitFor(async () => expect((await reader.eventHistory(now, now, 10, "earthquakes")).events).toHaveLength(1));
+      writer.capture([next], []);
+      await vi.waitFor(async () => expect((await reader.trail(first.id, first.ts, now)).points).toHaveLength(2));
+      expect((await reader.trail(first.id, first.ts, now)).status).toBe("postgres");
+    } finally { await writer.close(); await reader.close(); }
+  });
+});
+
+it("rejects invalid tool arguments and unregistered tools", () => {
+  expect(toolArguments("set_layer", '{"layer":"ships","visible":true}')).toEqual({ layer: "ships", visible: true });
+  expect(toolArguments("set_layer", '{"layer":"ships","visible":"yes"}')).toBeUndefined();
+  expect(toolArguments("fly_to", '{"altitude":2}')).toBeUndefined();
+  expect(toolArguments("get_alerts", '{"__proto__":{}}')).toBeUndefined();
+  expect(toolArguments("track_history", '{"id":"sh:123456789","hours":190}')).toBeUndefined();
+  expect(toolArguments("search_intelligence", '{"radius_km":100,"layer":"wildfires"}')).toBeDefined();
+});
+
+it("counts disconnected regions by their polygons and preserves explicitly requested bounding boxes", () => {
+  const region: Parameters<typeof inRegion>[0] = {
+    bounds: { west: -70, south: 10, east: 9, north: 56 },
+    polygons: [
+      [[[3, 50], [8, 50], [8, 55], [3, 55], [3, 50]], [[4, 51], [5, 51], [5, 52], [4, 52], [4, 51]]],
+      [[[-69, 11], [-67, 11], [-67, 13], [-69, 13], [-69, 11]]],
+    ],
+  };
+  expect(inRegion(region, { lat: 53, lon: 6 }, "boundary")).toBe(true);
+  expect(inRegion(region, { lat: 12, lon: -68 }, "boundary")).toBe(true);
+  expect(inRegion(region, { lat: 51.5, lon: 4.5 }, "boundary")).toBe(false);
+  expect(inRegion(region, { lat: 48, lon: -12 }, "boundary")).toBe(false);
+  expect(inRegion(region, { lat: 48, lon: -12 }, "bounding_box")).toBe(true);
+});
+
+it("returns a retryable model issue when Groq rate-limits a command", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 429, headers: { "Retry-After": "17" } })));
+  const response = await handleCommand("Show aircraft above 35,000 feet.", {
+    entities: () => [], satellites: () => [], groqKey: "fixture", groqModel: "openai/gpt-oss-120b",
+  });
+  expect(response).toMatchObject({ engine: "rules", modelIssue: { code: "rate_limited", retryAfterSeconds: 17 } });
+});
+
+it("preserves the real aircraft sample when Groq rate-limits answer synthesis", async () => {
+  const call = { id: "filter", function: { name: "filter_entities", arguments: '{"layer":"aircraft","min_altitude_ft":5000,"max_altitude_ft":15000}' } };
+  const upstream = vi.fn()
+    .mockResolvedValueOnce(Response.json({ choices: [{ message: { tool_calls: [call] } }] }))
+    .mockResolvedValueOnce(new Response(null, { status: 429, headers: { "Retry-After": "4", "x-ratelimit-reset-tokens": "18.2s" } }));
+  vi.stubGlobal("fetch", upstream);
+  const fixture = { id: "ac:a12345", type: "aircraft" as const, name: "TEST42", alt: 3600, speed: 200,
+    lat: 19.1, lon: 72.8, ts: Date.now(), heading: 90, meta: { source: "Test adapter" } };
+  const result = await handleCommand("List aircraft between 5,000 and 15,000 feet.", {
+    entities: () => [fixture, { ...fixture, id: "ac:b12345", name: "OUTSIDE", alt: 6000 }],
+    satellites: () => [], groqKey: "fixture", groqModel: "openai/gpt-oss-120b",
+  });
+  expect(result).toMatchObject({ engine: "llm", tools: ["filter_entities"], modelIssue: { code: "rate_limited", retryAfterSeconds: 19 } });
+  expect(result.reply).toContain("Sample: 1 of 1 records.");
+  expect(result.reply).toContain("TEST42 (ac:a12345)");
+  expect(result.reply).not.toContain("OUTSIDE");
+});
+
+it("gives the model an exact UTC timestamp for a nearest-entity report", async () => {
+  const report = "2026-12-10T13:32:32.000Z";
+  const call = { id: "nearest", function: { name: "nearest_entity", arguments: '{"place":"Mumbai","layer":"aircraft"}' } };
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(Response.json({ choices: [{ message: { tool_calls: [call] } }] }))
+    .mockResolvedValueOnce(Response.json({ results: [{ name: "Mumbai", latitude: 19.1, longitude: 72.8 }] }))
+    .mockResolvedValueOnce(Response.json({ choices: [{ message: { content: report } }] }));
+  vi.stubGlobal("fetch", fetcher);
+  await handleCommand("Find the nearest tracked aircraft to Mumbai.", {
+    entities: () => [{ id: "ac:a12345", type: "aircraft", name: "TEST42", alt: 3600, speed: 200,
+      lat: 19.11, lon: 72.81, ts: Date.parse(report), heading: 90, meta: { source: "Test adapter" } }],
+    satellites: () => [], groqKey: "fixture", groqModel: "openai/gpt-oss-120b",
+  });
+  const messages = JSON.parse(fetcher.mock.calls[2][1].body).messages;
+  expect(JSON.parse(messages.at(-1).content)).toMatchObject({ reportedAtUtc: report, source: "Test adapter" });
+});
+
+it("renders a heading evaluation after one model call using the actual count and speed floor", async () => {
+  const call = { id: "heading", function: { name: "heading_toward", arguments: '{"place":"Bengaluru","layer":"aircraft","min_speed_knots":250}' } };
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(Response.json({ choices: [{ message: { tool_calls: [call] } }] }))
+    .mockResolvedValueOnce(Response.json({ results: [{ name: "Bengaluru", latitude: 0, longitude: 0 }] }));
+  vi.stubGlobal("fetch", fetcher);
+  const makeAircraft = (n: number): Entity => ({ id: "ac:" + String(n).padStart(6, "0"), type: "aircraft",
+    name: "TEST" + n, alt: 3600, speed: 135, lat: 0, lon: -n, ts: Date.now(), heading: 90, meta: { source: "Test adapter" } });
+  const result = await handleCommand("Are any fast-moving aircraft pointed toward Bengaluru?", {
+    entities: () => [...Array.from({ length: 9 }, (_, i) => makeAircraft(i + 1)), { ...makeAircraft(10), speed: 70 }],
+    satellites: () => [], groqKey: "fixture", groqModel: "openai/gpt-oss-120b", responseMode: "tool_evidence",
+  });
+  expect(fetcher.mock.calls.filter(([url]) => String(url).includes("api.groq.com"))).toHaveLength(1);
+  expect(result).toMatchObject({ engine: "llm", tools: ["heading_toward"], answerMode: "tool_evidence" });
+  expect(result.reply).toContain("9 aircraft");
+  expect(result.reply).toContain("Minimum speed: 250 kt");
+  expect(result.reply).toContain("Nearest 8 of 9 matches");
+  expect(result.reply).toContain("Heading alignment does not establish a destination");
+  expect(result.reply).not.toContain("TEST10");
+});
+
+it("resolves common satellite names to their catalog numbers", () => {
+  expect(satelliteQuery("Hubble Space Telescope")).toBe("20580");
+  expect(satelliteQuery("TIANGONG")).toBe("48274");
+  expect(satelliteQuery("sat:25544")).toBe("25544");
+});
+
+it("selects Hubble by its catalog ID when the command also requests orbital elements", async () => {
+  const calls = [
+    { id: "select", function: { name: "find_entity", arguments: '{"query":"HUBBLE"}' } },
+    { id: "orbit", function: { name: "get_satellites", arguments: '{"query":"HUBBLE"}' } },
+  ];
+  vi.stubGlobal("fetch", vi.fn()
+    .mockResolvedValueOnce(Response.json({ choices: [{ message: { tool_calls: calls } }] }))
+    .mockResolvedValueOnce(Response.json({ choices: [{ message: { content: "Here are the orbital elements." } }] })));
+  const result = await handleCommand("Focus on HUBBLE and report the timestamp of its orbital elements.", {
+    entities: () => [], satellites: () => [{ id: "sat:20580", name: "HST" }],
+    groqKey: "fixture", groqModel: "openai/gpt-oss-120b", evaluation: true,
+  });
+  expect(result.tools).toEqual(["find_entity", "get_satellites"]);
+  expect(result.actions).toEqual([{ type: "select", id: "sat:20580", label: "HST" }]);
+  expect(result.evaluation?.traces[0].result).toMatchObject({
+    match: { id: "sat:20580", name: "HST" }, snapshotUtc: expect.stringMatching(/Z$/),
+  });
+});
+
+it("computes weather forecast summaries from reported model hours with exact UTC timestamps", async () => {
+  const call = { id: "weather", function: { name: "get_weather", arguments: '{"place":"Helsinki"}' } };
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(Response.json({ choices: [{ message: { tool_calls: [call] } }] }))
+    .mockResolvedValueOnce(Response.json({ results: [{ name: "Helsinki", country: "Finland", latitude: 60.17, longitude: 24.94 }] }))
+    .mockResolvedValueOnce(Response.json({
+      current: { time: "2026-12-10T13:00", temperature_2m: 2, wind_speed_10m: 8, wind_gusts_10m: 14 },
+      hourly: { time: ["2026-12-10T13:00", "2026-12-10T14:00"], temperature_2m: [2, 3], precipitation: [0, 1.2] },
+    }));
+  vi.stubGlobal("fetch", fetcher);
+  const result = await handleCommand("Do the forecast hours for Helsinki include precipitation?", {
+    entities: () => [], satellites: () => [], groqKey: "fixture", groqModel: "openai/gpt-oss-120b",
+    responseMode: "tool_evidence", evaluation: true,
+  });
+  expect(result.evaluation?.modelCalls).toBe(1);
+  expect(result.reply).toContain("2026-12-10T13:00:00.000Z");
+  expect(result.reply).toContain("1 of 2 reported forecast hours");
+  expect(result.reply).toContain("1.2 mm");
+  expect(result.evaluation?.traces[0].result).toMatchObject({ forecastWindow: { precipitationAmountMm: 1.2, hoursWithPrecipitation: 1 } });
+});
+
+it("continues evaluation long enough to execute both requested layer actions", async () => {
+  vi.useFakeTimers();
+  const toolCall = (id: string, args: object) => Response.json({ choices: [{ message: { tool_calls: [
+    { id, function: { name: "set_layer", arguments: JSON.stringify(args) } },
+  ] } }] });
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(toolCall("a", { layer: "earthquakes", visible: true }))
+    .mockResolvedValueOnce(Response.json({}, { status: 429, headers: { "retry-after": "1" } }))
+    .mockResolvedValueOnce(toolCall("b", { layer: "weather", visible: false }));
+  vi.stubGlobal("fetch", fetcher);
+  const pending = handleCommand("Show earthquakes and turn off weather.", {
+    entities: () => [], satellites: () => [], groqKey: "fixture", groqModel: "openai/gpt-oss-120b",
+    responseMode: "tool_evidence", evaluation: true,
+  });
+  await vi.advanceTimersByTimeAsync(2000);
+  const reply = await pending;
+  expect(reply.actions).toEqual([
+    { type: "set_layer", layer: "earthquakes", visible: true },
+    { type: "set_layer", layer: "weather", visible: false },
+  ]);
+  expect(reply.evaluation?.modelCalls).toBe(3);
+  expect(fetcher.mock.calls[1][1].body).toBe(fetcher.mock.calls[2][1].body);
+  const fallback = await handleCommand("Show earthquakes and turn off weather.", {
+    entities: () => [], satellites: () => [], groqModel: "openai/gpt-oss-120b",
+  });
+  expect(fallback.engine).toBe("rules");
+  expect(fallback.actions).toEqual(reply.actions);
+});
+
+it("composes multi-tool replies from the completed records and actions", async () => {
+  const timestamp = "2026-12-10T13:00:00.000Z";
+  vi.stubGlobal("fetch", vi.fn()
+    .mockResolvedValueOnce(Response.json({ choices: [{ message: { tool_calls: [
+      { id: "a", function: { name: "set_layer", arguments: '{"layer":"weather","visible":true}' } },
+      { id: "b", function: { name: "provider_health", arguments: '{"category":"aircraft"}' } },
+    ] } }] }))
+    .mockResolvedValueOnce(Response.json({ choices: [{ message: { content: "Incorrect synthesis says the provider updated in 2024." } }] })));
+  const result = await handleCommand("Turn on weather and report aircraft provider health.", {
+    entities: () => [], satellites: () => [], groqKey: "fixture", groqModel: "openai/gpt-oss-120b",
+    sources: () => ({ OpenSky: { ok: true, count: 5, lastUpdate: Date.parse(timestamp) } }),
+  });
+  expect(result.reply).toContain("Showing weather.");
+  expect(result.reply).toContain(timestamp);
+  expect(result.reply).not.toContain("2024");
+  expect(result.actions).toEqual([{ type: "set_layer", layer: "weather", visible: true }]);
+});
+
+it("retries a model-rejected tool call without the short completion budget", async () => {
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(Response.json({ error: { code: "tool_use_failed" } }, { status: 400 }))
+    .mockResolvedValueOnce(Response.json({ choices: [{ message: { tool_calls: [
+      { id: "a", function: { name: "clear_selection", arguments: "{}" } },
+    ] } }] }));
+  vi.stubGlobal("fetch", fetcher);
+  const reply = await handleCommand("Deselect the current object.", {
+    entities: () => [], satellites: () => [], groqKey: "fixture", groqModel: "openai/gpt-oss-120b",
+    responseMode: "tool_evidence", evaluation: true,
+  });
+  expect(reply).toMatchObject({ engine: "llm", actions: [{ type: "clear_selection" }] });
+  expect(JSON.parse(fetcher.mock.calls[0][1].body)).toHaveProperty("max_completion_tokens");
+  expect(JSON.parse(fetcher.mock.calls[1][1].body)).not.toHaveProperty("max_completion_tokens");
+});
+
+it("filters alert categories before reducing the alert list to 200", () => {
+  const tracking = new Tracking();
+  const now = Date.now();
+  tracking.capture([], [
+    { id: "usgs:older", layer: "earthquakes", name: "Test earthquake", lat: 0, lon: 0, ts: now - 6000,
+      source: "USGS", freshness: "observation", details: { magnitude: 6 } },
+    ...Array.from({ length: 205 }, (_, i) => ({
+      id: "firms:test:" + i, layer: "wildfires" as const, name: "Test detection", lat: 0, lon: 0, ts: now,
+      source: "NASA FIRMS", freshness: "delayed" as const, details: { confidence: "h" },
+    })),
+  ], now);
+  expect(tracking.list(true)).toHaveLength(200);
+  expect(tracking.list(true, undefined, a => a.eventLayer === "earthquakes").map(a => a.id)).toEqual(["usgs:older"]);
+});
+
+it("feeds multiple validated tool results to Groq-compatible completions", async () => {
+  const requests: { messages: { role: string }[] }[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+    requests.push(JSON.parse(String(init?.body)));
+    return Response.json({ choices: [{ message: requests.length === 1 ? { tool_calls: [
+      { id: "c1", function: { name: "set_layer", arguments: '{"layer":"storms","visible":true}' } },
+      { id: "c2", function: { name: "provider_health", arguments: "{}" } },
+    ] } : { content: "Storms enabled. Provider coverage is unavailable." } }] });
+  }));
+  const reply = await handleCommand("Show storms and say whether the feed is available.", {
+    entities: () => [], satellites: () => [], groqKey: "fixture", groqModel: "openai/gpt-oss-120b",
+  });
+  expect(reply).toMatchObject({ engine: "llm", actions: [{ type: "set_layer", layer: "storms", visible: true }] });
+  expect(requests[1].messages.filter(m => m.role === "tool")).toHaveLength(2);
+});
+
+

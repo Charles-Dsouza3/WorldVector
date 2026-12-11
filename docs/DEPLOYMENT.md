@@ -1,0 +1,94 @@
+# Deployment
+
+## Vercel and Render
+
+1. Push this project to a GitHub repository named `worldvector`. Keep local environment files out of Git.
+2. In Vercel, import the repository as a Next.js project. Set the root directory to `web` and use Node.js 24. Open the production URL with `/?demo=1` to verify the sample globe.
+3. Create a Render PostgreSQL database and a Node web service in the same region. The backend service uses the `server` root directory, `npm ci --include=dev && npm run build` as its build command, `npm start` as its start command and `/health` as its health check.
+4. Run the migrations below from your laptop using Render’s external database URL. Set the Render backend’s `DATABASE_URL` to the internal database URL, and set `CORS_ORIGIN` to the exact Vercel production origin. Render supplies `PORT`.
+5. Set the live provider credentials from `server/.env.example` on Render. Use the [Kpler AIS settings](#kpler-ais) for maritime feeds. Enter the backend origin on Vercel as `NEXT_PUBLIC_SERVER_URL` and redeploy the frontend.
+6. Check that Render’s `/health` reports `"storage":"postgres"`. Open the production globe and verify the stream connects. Share the `/?demo=1` link with users who do not need the live token.
+
+[Vercel build configuration](https://vercel.com/docs/builds/configure-a-build) · [Render Web Services](https://render.com/docs/web-services) · [Render database connection URLs](https://render.com/docs/postgresql-creating-connecting)
+
+## Database
+
+Provision PostgreSQL 16 or newer. Apply the SQL files in numeric order. The tables are safe to create again. Set `DATABASE_URL` for the server process and grant its database role access to the three tables.
+
+```sh
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f server/migrations/001_history.sql
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f server/migrations/002_event_history.sql
+```
+
+The backend samples reports at most once every 30 seconds per track, batches writes and prunes expired records hourly. Retention defaults to seven days and is configurable from 1 to 365 days. In-memory history retains up to 120 samples per track with global bounds. Archive capture starts when this service starts receiving reports. It does not backfill time periods before deployment.
+
+## Build and serve
+
+```sh
+npm ci --prefix server
+npm run build --prefix server
+npm ci --prefix web
+NEXT_PUBLIC_SERVER_URL=https://api.example.com npm run build --prefix web
+npm start --prefix server
+npm start --prefix web
+```
+
+Run the server and web start commands as separate supervised processes. Put both behind TLS. Set `CORS_ORIGIN=https://your-web-origin` and route `/stream` with WebSocket upgrade support and an idle timeout beyond 40 seconds. Set the public URL before building the web application. Keep OpenSky, Kpler AIS, FIRMS, Groq and database credentials only in the server environment.
+
+Configure `STREAM_ACCESS_TOKEN` for the stream, agent and alert acknowledgements. The token is entered in the browser when the stream reports LOCKED. For private deployments, protect both origins and all HTTP reads with your gateway or identity proxy. Configure gateway quotas as well, since the built-in rate counters and shared acknowledgements are local to a deployment.
+
+Use a dedicated Valhalla instance or licensed endpoint if the service receives sustained traffic. Verify coverage, terms and map attribution for each provider in the deployment's intended region and use case. Monitor `/health`, log events `provider_failure` and `history_storage_unavailable`, and verify traffic through the external TLS endpoint before cutover.
+
+## Kpler AIS
+
+If Kpler is unavailable, the globe loads recent Open Waters AIS vessel tiles directly in the browser. No Open Waters key is needed for these tiles. The app displays attribution and uses those positions only for the globe markers. Backend maritime analysis and stored trails continue to use the configured server-side feed. [Open Waters tile reference](https://openwaters.io/api/ais/#vessels) · [Source terms](https://openwaters.io/ais/#license)
+
+1. Visit the [Kpler developer portal](https://developers.kpler.com/) and request access to **Geospatial Web Services → Latest Vessel Information (LVI) → WFS GeoJSON**. Ask for a **global satellite + terrestrial AIS entitlement**, a WFS token or WFS username and password, and confirmation that the agreement allows your intended display and PostgreSQL retention. Share the intended polling rate and ask whether the plan applies any extra result limits. [LVI authentication and schema](https://servicedocs-sm.kpler.com/latest-vessel-information-lvi/#authentication)
+2. Add the WFS token to `server/.env` as `KPLER_AIS_TOKEN`. For HTTP Basic credentials, use `KPLER_AIS_USERNAME` and `KPLER_AIS_PASSWORD` and leave the token unset. Remove the retired `AISSTREAM_API_KEY` and `SHIP_PROVIDER` entries. On Render, set the Kpler values in the backend service environment.
+3. Start the backend with `npm run dev` from `server`. In a second terminal in the same directory, run `node test/kpler-smoke.mjs` after its first poll. The script checks local provider health, counts reports in Atlantic, Indian Ocean and Pacific test windows, and checks for satellite provenance. It prints counts and report times. Open **Intelligence → Provider health** for the Kpler status, or select a ship for its **AIS reception** and **Last reported** fields.
+
+```dotenv
+KPLER_AIS_TOKEN=
+KPLER_AIS_USERNAME=
+KPLER_AIS_PASSWORD=
+KPLER_AIS_POLL_SECONDS=300
+KPLER_AIS_MAX_AGE_MINUTES=180
+KPLER_AIS_RESULTS_PER_SECTOR=750
+```
+
+Eight world sectors are queried per poll, at most two in parallel. Results are sorted by the provider timestamp and capped per sector. The globe shows a sample of recent received reports. Each ship is drawn at its reported coordinate. The max age is configurable for the cadence of your satellite coverage. If a poll fails, the prior snapshot remains available until individual reports age out. Provider health shows the failure, and HTTP 429 honors the upstream cooldown.
+
+HTTP 401 or 403 usually means the credential or LVI entitlement needs checking. A successful request can still return sparse coverage. Compare the timestamp and reception source in your regions with the provider's coverage and entitlement.
+
+## Verify and release
+
+### Route planner providers
+
+- The 2D route map uses Leaflet with Esri imagery and reference labels for Satellite and Hybrid, and OpenStreetMap raster tiles for Road. Set `NEXT_PUBLIC_ROAD_TILE_URL` before building if you operate a compatible authorized road tile service. Review [OpenStreetMap tile usage](https://operations.osmfoundation.org/policies/tiles/) before using the public tiles at scale.
+- Place suggestions use Photon, with a fallback for named places from Open-Meteo Geocoding. Set `PHOTON_URL` to a self-hosted or managed Photon base for regular traffic. [Photon documentation](https://github.com/komoot/photon).
+- Valhalla serves road modes, with an OSRM foot profile fallback for walking restrictions. The public Valhalla instance limits walking by endpoint distance. Set `OSRM_FOOT_URL` to a dedicated pedestrian-profile endpoint for production. [FOSSGIS routing service and usage](https://routing.openstreetmap.de/about.html).
+- Public transit needs `VALHALLA_TRANSIT_URL` pointing to a Valhalla deployment with transit tiles for the intended region. Airplane routes use a snapshot of [public-domain OurAirports data](https://ourairports.com/data/) filtered to airports with scheduled service and an IATA code. They draw great-circle estimates. Ship routes use the [Eurostat SeaRoute network](https://eurostat.github.io/searoute/) via `searoute-ts` for port-to-port estimates. Neither estimate queries travel schedules, fares or availability.
+
+```sh
+npm run typecheck --prefix server
+npm run lint --prefix server
+npm test --prefix server
+npm run typecheck --prefix web
+npm run lint --prefix web
+cd web
+npx playwright install chromium
+npm run test:e2e
+```
+
+For the PostgreSQL integration test, set `TEST_DATABASE_URL` to an isolated migrated database. Run `npm run smoke --prefix server` against a running backend to sample real upstreams. Set `SMOKE_BASE_URL` if the API is elsewhere. Smoke output reports unavailable integrations individually.
+
+For agent evaluation, set the server's Groq key, run the server, and invoke `npm run eval --prefix server`. Set `EVAL_BASE_URL` and `STREAM_ACCESS_TOKEN` if necessary. `EVAL_LIMIT` runs the first N cases. Tool selection is mechanically scored, while each JSON result contains a rubric for factual accuracy and provenance review. These runs use the live Groq account and data sources.
+
+GitHub Actions applies migrations in its PostgreSQL service, validates both applications, runs Vitest and Chromium, and creates a source release for a passing version tag. The workflow does not assume a cloud account or deploy to an unspecified production host.
+
+## Storage and scaling decisions
+
+PostgreSQL is used for per-entity time-window reads, retained events and alert history. A fixed grid in the Node process indexes in-memory viewport queries. RBush would help when mixed point and polygon data need more selective dynamic indexing. PostGIS would add value when persisted regional geometry queries and polygon joins are needed. TimescaleDB becomes worth benchmarking when compressed time partitions or larger sustained ingestion are required. Turf.js would help with polygon operations, while the current public APIs use rectangular viewport or geofence checks and a great-circle distance calculation.
+
+Operate one ingest/API process per deployment for consistent live state and bounded provider load. Multi-replica state, cross-process fanout and sustained high-volume performance require additional engineering and validation.
+

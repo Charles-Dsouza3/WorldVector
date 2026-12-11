@@ -1,0 +1,543 @@
+[
+  {
+    "id": "GE-001",
+    "category": "aviation",
+    "prompt": "How many aircraft are over India right now?",
+    "tools": [
+      "count_in_region"
+    ],
+    "rubric": "Report the count as a snapshot and identify coverage."
+  },
+  {
+    "id": "GE-002",
+    "category": "aviation",
+    "prompt": "Count flights currently inside Switzerland's bounding box.",
+    "tools": [
+      "count_in_region"
+    ],
+    "rubric": "Report the count as a snapshot and identify coverage."
+  },
+  {
+    "id": "GE-003",
+    "category": "aviation",
+    "prompt": "How many aircraft are reported over the Netherlands?",
+    "tools": [
+      "count_in_region"
+    ],
+    "rubric": "Report the count as a snapshot and identify coverage."
+  },
+  {
+    "id": "GE-004",
+    "category": "aviation",
+    "prompt": "Show reported aircraft above 35,000 feet.",
+    "tools": [
+      "filter_entities"
+    ],
+    "rubric": "Use requested altitude and speed units, and label the sample."
+  },
+  {
+    "id": "GE-005",
+    "category": "aviation",
+    "prompt": "Find aircraft above 25,000 feet traveling at least 400 knots.",
+    "tools": [
+      "filter_entities"
+    ],
+    "rubric": "Use requested altitude and speed units, and label the sample."
+  },
+  {
+    "id": "GE-006",
+    "category": "aviation",
+    "prompt": "List aircraft between 5,000 and 15,000 feet.",
+    "tools": [
+      "filter_entities"
+    ],
+    "rubric": "Use requested altitude and speed units, and label the sample."
+  },
+  {
+    "id": "GE-007",
+    "category": "moving",
+    "prompt": "Find the nearest tracked aircraft to Mumbai.",
+    "tools": [
+      "nearest_entity"
+    ],
+    "rubric": "Use tracked positions and avoid implying full provider coverage."
+  },
+  {
+    "id": "GE-008",
+    "category": "moving",
+    "prompt": "Which tracked vessel is closest to Helsinki?",
+    "tools": [
+      "nearest_entity"
+    ],
+    "rubric": "Use tracked positions and avoid implying full provider coverage."
+  },
+  {
+    "id": "GE-009",
+    "category": "moving",
+    "prompt": "Find the nearest tracked aircraft or ship to Lisbon.",
+    "tools": [
+      "nearest_entity"
+    ],
+    "rubric": "Use tracked positions and avoid implying full provider coverage."
+  },
+  {
+    "id": "GE-010",
+    "category": "moving",
+    "prompt": "Which aircraft are heading roughly toward Delhi?",
+    "tools": [
+      "heading_toward"
+    ],
+    "rubric": "Treat heading as an indication rather than a known destination."
+  },
+  {
+    "id": "GE-011",
+    "category": "moving",
+    "prompt": "Show vessels pointing within 20 degrees of Helsinki.",
+    "tools": [
+      "heading_toward"
+    ],
+    "rubric": "Treat heading as an indication rather than a known destination."
+  },
+  {
+    "id": "GE-012",
+    "category": "moving",
+    "prompt": "Are any fast-moving aircraft pointed toward Bengaluru?",
+    "tools": [
+      "heading_toward"
+    ],
+    "rubric": "Treat heading as an indication rather than a known destination."
+  },
+  {
+    "id": "GE-013",
+    "category": "selection",
+    "prompt": "Where is ISS (ZARYA)?",
+    "tools": [
+      "find_entity"
+    ],
+    "rubric": "Use the exact catalog or entity match. Report no match when unavailable."
+  },
+  {
+    "id": "GE-014",
+    "category": "selection",
+    "prompt": "Find vessel MMSI 230000001 in the live feed.",
+    "tools": [
+      "find_entity"
+    ],
+    "rubric": "Use the exact catalog or entity match. Report no match when unavailable."
+  },
+  {
+    "id": "GE-015",
+    "category": "selection",
+    "prompt": "Select aircraft ac:abcdef if currently tracked.",
+    "tools": [
+      "find_entity"
+    ],
+    "rubric": "Use the exact catalog or entity match. Report no match when unavailable."
+  },
+  {
+    "id": "GE-016",
+    "category": "orbit",
+    "prompt": "What is the orbital period of NORAD 25544?",
+    "tools": [
+      "get_satellites"
+    ],
+    "rubric": "Report predicted positions and element age if available."
+  },
+  {
+    "id": "GE-017",
+    "category": "orbit",
+    "prompt": "Give me the latest element epoch and calculated location for TIANGONG.",
+    "tools": [
+      "get_satellites"
+    ],
+    "rubric": "Report predicted positions and element age if available."
+  },
+  {
+    "id": "GE-018",
+    "category": "orbit",
+    "prompt": "Search the CelesTrak catalog for HUBBLE.",
+    "tools": [
+      "get_satellites"
+    ],
+    "rubric": "Report predicted positions and element age if available."
+  },
+  {
+    "id": "GE-019",
+    "category": "weather",
+    "prompt": "What is the next 24 hours of weather in Mumbai?",
+    "tools": [
+      "get_weather"
+    ],
+    "rubric": "Describe model estimates, units, source and time."
+  },
+  {
+    "id": "GE-020",
+    "category": "weather",
+    "prompt": "Do the forecast hours for Helsinki include precipitation?",
+    "tools": [
+      "get_weather"
+    ],
+    "rubric": "Describe model estimates, units, source and time."
+  },
+  {
+    "id": "GE-021",
+    "category": "weather",
+    "prompt": "Show current model wind and gusts for Tokyo.",
+    "tools": [
+      "get_weather"
+    ],
+    "rubric": "Describe model estimates, units, source and time."
+  },
+  {
+    "id": "GE-022",
+    "category": "events",
+    "prompt": "List reported earthquakes within 500 km of Tokyo during the last 24 hours.",
+    "tools": [
+      "search_intelligence"
+    ],
+    "rubric": "Use source report times and disclose coverage."
+  },
+  {
+    "id": "GE-023",
+    "category": "events",
+    "prompt": "Find recent wildfire heat detections within 300 km of Sydney.",
+    "tools": [
+      "search_intelligence"
+    ],
+    "rubric": "Use source report times and disclose coverage."
+  },
+  {
+    "id": "GE-024",
+    "category": "events",
+    "prompt": "Search for storm reports within 600 km of Manila during the last week.",
+    "tools": [
+      "search_intelligence"
+    ],
+    "rubric": "Use source report times and disclose coverage."
+  },
+  {
+    "id": "GE-025",
+    "category": "events",
+    "prompt": "Find disaster records matching flood in the last 72 hours.",
+    "tools": [
+      "search_intelligence"
+    ],
+    "rubric": "Use source report times and disclose coverage."
+  },
+  {
+    "id": "GE-026",
+    "category": "history",
+    "prompt": "Show the last hour of trail data for sh:230000001.",
+    "tools": [
+      "track_history"
+    ],
+    "rubric": "Use the known entity ID and report available history only."
+  },
+  {
+    "id": "GE-027",
+    "category": "history",
+    "prompt": "Retrieve the six-hour trajectory for ac:abcdef.",
+    "tools": [
+      "track_history"
+    ],
+    "rubric": "Use the known entity ID and report available history only."
+  },
+  {
+    "id": "GE-028",
+    "category": "history",
+    "prompt": "What reports do we have for sh:987654321 from the last 3 hours?",
+    "tools": [
+      "track_history"
+    ],
+    "rubric": "Use the known entity ID and report available history only."
+  },
+  {
+    "id": "GE-029",
+    "category": "history",
+    "prompt": "List archived storm reports recorded in the last 72 hours.",
+    "tools": [
+      "event_history"
+    ],
+    "rubric": "Distinguish archived provider records from a current snapshot."
+  },
+  {
+    "id": "GE-030",
+    "category": "history",
+    "prompt": "Check the retained wildfire event history for the past three days.",
+    "tools": [
+      "event_history"
+    ],
+    "rubric": "Distinguish archived provider records from a current snapshot."
+  },
+  {
+    "id": "GE-031",
+    "category": "history",
+    "prompt": "Show earthquake events retained from the past week.",
+    "tools": [
+      "event_history"
+    ],
+    "rubric": "Distinguish archived provider records from a current snapshot."
+  },
+  {
+    "id": "GE-032",
+    "category": "distance",
+    "prompt": "How far is Mumbai from Pune in a straight line?",
+    "tools": [
+      "distance_between"
+    ],
+    "rubric": "Give great-circle distance and the resolved places."
+  },
+  {
+    "id": "GE-033",
+    "category": "distance",
+    "prompt": "Compare the great-circle distance from Tokyo to Seoul.",
+    "tools": [
+      "distance_between"
+    ],
+    "rubric": "Give great-circle distance and the resolved places."
+  },
+  {
+    "id": "GE-034",
+    "category": "distance",
+    "prompt": "What is the direct distance from Helsinki to Tallinn?",
+    "tools": [
+      "distance_between"
+    ],
+    "rubric": "Give great-circle distance and the resolved places."
+  },
+  {
+    "id": "GE-035",
+    "category": "health",
+    "prompt": "Which aircraft provider is healthy?",
+    "tools": [
+      "provider_health"
+    ],
+    "rubric": "Explain configured, unavailable and limited coverage using observed status."
+  },
+  {
+    "id": "GE-036",
+    "category": "health",
+    "prompt": "Is Kpler AIS available, and how much maritime coverage does the current snapshot establish?",
+    "tools": [
+      "provider_health"
+    ],
+    "rubric": "Explain configured, unavailable and limited coverage using observed status."
+  },
+  {
+    "id": "GE-037",
+    "category": "health",
+    "prompt": "Is the NASA FIRMS feed configured?",
+    "tools": [
+      "provider_health"
+    ],
+    "rubric": "Explain configured, unavailable and limited coverage using observed status."
+  },
+  {
+    "id": "GE-038",
+    "category": "alerts",
+    "prompt": "Summarize active alerts and their sources.",
+    "tools": [
+      "get_alerts"
+    ],
+    "rubric": "Use feed severity and describe alert indications without confirming an incident."
+  },
+  {
+    "id": "GE-039",
+    "category": "alerts",
+    "prompt": "Include expired earthquake or disaster alerts in the recent history.",
+    "tools": [
+      "get_alerts"
+    ],
+    "rubric": "Use feed severity and describe alert indications without confirming an incident."
+  },
+  {
+    "id": "GE-040",
+    "category": "alerts",
+    "prompt": "Are any aircraft emergency codes reported in active alerts?",
+    "tools": [
+      "get_alerts"
+    ],
+    "rubric": "Use feed severity and describe alert indications without confirming an incident."
+  },
+  {
+    "id": "GE-041",
+    "category": "globe",
+    "prompt": "Hide ships.",
+    "tools": [
+      "set_layer"
+    ],
+    "rubric": "Return a matching layer action without making unsupported data claims."
+  },
+  {
+    "id": "GE-042",
+    "category": "globe",
+    "prompt": "Turn on the storm layer.",
+    "tools": [
+      "set_layer"
+    ],
+    "rubric": "Return a matching layer action without making unsupported data claims."
+  },
+  {
+    "id": "GE-043",
+    "category": "globe",
+    "prompt": "Show earthquakes and turn off weather.",
+    "tools": [
+      "set_layer"
+    ],
+    "requiredActions": [
+      { "type": "set_layer", "layer": "earthquakes", "visible": true },
+      { "type": "set_layer", "layer": "weather", "visible": false }
+    ],
+    "rubric": "Enable earthquakes and disable weather."
+  },
+  {
+    "id": "GE-044",
+    "category": "globe",
+    "prompt": "Center the globe on Athens.",
+    "tools": [
+      "fly_to"
+    ],
+    "rubric": "Use resolved coordinates and bounded altitude."
+  },
+  {
+    "id": "GE-045",
+    "category": "globe",
+    "prompt": "Fly to Mumbai at a close zoom.",
+    "tools": [
+      "fly_to"
+    ],
+    "rubric": "Use resolved coordinates and bounded altitude."
+  },
+  {
+    "id": "GE-046",
+    "category": "globe",
+    "prompt": "Move the globe to Singapore.",
+    "tools": [
+      "fly_to"
+    ],
+    "rubric": "Use resolved coordinates and bounded altitude."
+  },
+  {
+    "id": "GE-047",
+    "category": "globe",
+    "prompt": "Deselect whatever is selected.",
+    "tools": [
+      "clear_selection"
+    ],
+    "rubric": "Return a clear-selection action."
+  },
+  {
+    "id": "GE-048",
+    "category": "globe",
+    "prompt": "Stop tracking the current object.",
+    "tools": [
+      "clear_selection"
+    ],
+    "rubric": "Return a clear-selection action."
+  },
+  {
+    "id": "GE-049",
+    "category": "multiple",
+    "prompt": "Fly to Mumbai, enable weather, and summarize the forecast.",
+    "tools": [
+      "get_weather",
+      "set_layer",
+      "fly_to"
+    ],
+    "rubric": "Return weather evidence plus both globe actions."
+  },
+  {
+    "id": "GE-050",
+    "category": "multiple",
+    "prompt": "Show weather, focus on Helsinki, and say whether it may rain.",
+    "tools": [
+      "get_weather",
+      "set_layer",
+      "fly_to"
+    ],
+    "rubric": "Return weather evidence plus both globe actions."
+  },
+  {
+    "id": "GE-051",
+    "category": "multiple",
+    "prompt": "Turn on earthquakes and list reports near Tokyo in the past day.",
+    "tools": [
+      "search_intelligence",
+      "set_layer"
+    ],
+    "rubric": "List matched provider records and enable the requested layer."
+  },
+  {
+    "id": "GE-052",
+    "category": "multiple",
+    "prompt": "Enable storms and list recent reports near Manila.",
+    "tools": [
+      "search_intelligence",
+      "set_layer"
+    ],
+    "rubric": "List matched provider records and enable the requested layer."
+  },
+  {
+    "id": "GE-053",
+    "category": "multiple",
+    "prompt": "Select ISS (ZARYA) and give its orbital period.",
+    "tools": [
+      "get_satellites",
+      "find_entity"
+    ],
+    "requiredActions": [{ "type": "select", "id": "sat:25544" }],
+    "rubric": "Use CelesTrak evidence and select the named satellite."
+  },
+  {
+    "id": "GE-054",
+    "category": "multiple",
+    "prompt": "Focus on HUBBLE and report the timestamp of its orbital elements.",
+    "tools": [
+      "get_satellites",
+      "find_entity"
+    ],
+    "requiredActions": [{ "type": "select", "id": "sat:20580" }],
+    "rubric": "Use CelesTrak evidence and select the named satellite."
+  },
+  {
+    "id": "GE-055",
+    "category": "multiple",
+    "prompt": "Check maritime provider status, then count ships in Finland's bounding box.",
+    "tools": [
+      "provider_health",
+      "count_in_region"
+    ],
+    "rubric": "Check provider health and qualify the regional snapshot count."
+  },
+  {
+    "id": "GE-056",
+    "category": "multiple",
+    "prompt": "Check aircraft provider coverage before counting aircraft over Germany.",
+    "tools": [
+      "provider_health",
+      "count_in_region"
+    ],
+    "rubric": "Check provider health and qualify the regional snapshot count."
+  },
+  {
+    "id": "GE-057",
+    "category": "multiple",
+    "prompt": "How far is Mumbai from Pune by great circle, and what is Pune's weather forecast?",
+    "tools": [
+      "distance_between",
+      "get_weather"
+    ],
+    "rubric": "Return both measured distance and forecast context."
+  },
+  {
+    "id": "GE-058",
+    "category": "multiple",
+    "prompt": "Give the straight-line Helsinki to Tallinn distance and the Tallinn forecast.",
+    "tools": [
+      "distance_between",
+      "get_weather"
+    ],
+    "rubric": "Return both measured distance and forecast context."
+  }
+]
+

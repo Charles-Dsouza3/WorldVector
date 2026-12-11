@@ -1,0 +1,6 @@
+Earth-at-night surface imagery: NASA Earth Observatory, Black Marble.
+https://science.nasa.gov/earth/earth-observatory/earth-at-night/maps/
+
+Local assets night.jpg, relief.png and stars.png were distributed as earth-night.jpg,
+earth-topology.png and night-sky.png in Vasco Asturiano’s three-globe examples.
+https://github.com/vasturiano/three-globe/tree/master/example/img

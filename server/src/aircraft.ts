@@ -1,0 +1,226 @@
+import { newest } from "./geo.js";
+import { upstream, UpstreamError } from "./providers.js";
+import type { Entity, SourceStatus } from "./types.js";
+
+const OPENSKY_URL = "https://opensky-network.org/api/states/all";
+const OPENSKY_TOKEN_URL = "https://auth.opensky-network.org/auth/realms/opensky-network/protocol/openid-connect/token";
+class OpenSkyAuthError extends Error {}
+type Region = { lat: number; lon: number; radiusNm: number; label: string };
+
+type OpenSkyState = [
+  string, string | null, string, number | null, number, number | null, number | null,
+  number | null, boolean, number | null, number | null, number | null, unknown,
+  number | null, string | null, ...unknown[],
+];
+
+type AdsbAircraft = {
+  hex?: string; flight?: string; lat?: number; lon?: number;
+  alt_baro?: number | "ground"; alt_geom?: number; gs?: number;
+  track?: number; seen?: number; seen_pos?: number; squawk?: string; category?: string;
+  t?: string; r?: string; dbFlags?: number;
+};
+
+const DEFAULT_REGIONS: Region[] = [
+  { lat: 19.076, lon: 72.878, radiusNm: 250, label: "Mumbai" },
+  { lat: 28.614, lon: 77.209, radiusNm: 250, label: "Delhi" },
+  { lat: 12.972, lon: 77.595, radiusNm: 250, label: "Bengaluru" },
+  { lat: 22.573, lon: 88.364, radiusNm: 250, label: "Kolkata" },
+  { lat: 17.385, lon: 78.487, radiusNm: 250, label: "Hyderabad" },
+];
+
+function parseRegions(raw?: string): Region[] {
+  if (!raw?.trim()) return DEFAULT_REGIONS;
+  const parsed = raw.split(";").map((part, i) => {
+    const [lat, lon, radius] = part.split(",").map(Number);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) return null;
+    return { lat, lon, radiusNm: Math.min(250, Math.max(25, radius || 250)), label: `Region ${i + 1}` };
+  }).filter((r): r is Region => !!r);
+  return parsed.length ? parsed : DEFAULT_REGIONS;
+}
+
+const MAX_AGE_MS = 2 * 60_000;
+
+export class AircraftSource {
+  private snapshot: Entity[] = [];
+  get entities(): Entity[] {
+    const cutoff = Date.now() - MAX_AGE_MS;
+    this.snapshot = this.snapshot.filter((entity) => entity.ts >= cutoff);
+    this.status = { ...this.status, count: this.snapshot.length };
+    return this.snapshot;
+  }
+  status: SourceStatus = { ok: false, count: 0, lastUpdate: null, note: "starting" };
+  private timer: NodeJS.Timeout | null = null;
+  private backoffMs = 0;
+  private stopped = true;
+  private primaryRetryAt = 0;
+  private accessToken?: { value: string; expiresAt: number };
+  readonly providers: Record<string, SourceStatus> = {
+    OpenSky: { ok: false, count: 0, lastUpdate: null, note: "Waiting for provider" },
+    "ADSB.lol": { ok: false, count: 0, lastUpdate: null, note: "Regional standby" },
+  };
+  private readonly regions: Region[];
+
+  constructor(
+    private intervalMs = 30_000,
+    regions?: string,
+    private env: NodeJS.ProcessEnv = process.env,
+  ) {
+    this.regions = parseRegions(regions);
+  }
+
+  start(onUpdate: () => void) {
+    const tick = async () => {
+      try {
+        if (Date.now() < this.primaryRetryAt) throw new Error("OpenSky cooldown");
+        await this.fetchOpenSky();
+        if (this.stopped) return;
+        this.providers.OpenSky = this.status;
+        this.backoffMs = 0;
+        onUpdate();
+      } catch (err) {
+        if (this.stopped) return;
+        const primaryError = err instanceof UpstreamError || err instanceof OpenSkyAuthError
+          ? err.message : "OpenSky unavailable or empty";
+        if (Date.now() >= this.primaryRetryAt) {
+          this.primaryRetryAt = Date.now() + Math.max(60_000, err instanceof UpstreamError
+            ? err.retryMs || (err.status === 429 ? 300_000 : 0) : 0);
+          this.providers.OpenSky = { ...this.providers.OpenSky, ok: false, note: primaryError };
+        }
+        try {
+          await this.fetchAdsbLol();
+          if (this.stopped) return;
+          this.providers["ADSB.lol"] = this.status;
+          this.backoffMs = 0;
+          this.status = {
+            ok: true, count: this.entities.length, lastUpdate: Date.now(),
+            note: `OpenSky unavailable (${primaryError}); ${this.status.note ?? "ADSB.lol regional fallback"}`,
+          };
+          onUpdate();
+        } catch (fallbackErr) {
+          if (this.stopped) return;
+          this.providers["ADSB.lol"] = { ...this.providers["ADSB.lol"], ok: false, note: "Regional fallback unavailable" };
+          this.backoffMs = Math.min((this.backoffMs || this.intervalMs) * 2, 5 * 60_000);
+          this.status = {
+            ...this.status, ok: false,
+            note: `${primaryError}; regional fallback failed: ${(fallbackErr as Error).message}; retrying in ${Math.round(this.backoffMs / 1000)}s`,
+          };
+          console.warn("[aircraft]", this.status.note);
+          onUpdate();
+        }
+      }
+      if (!this.stopped) this.timer = setTimeout(tick, this.intervalMs + this.backoffMs);
+    };
+    this.stopped = false;
+    void tick();
+  }
+
+  stop() {
+    this.stopped = true;
+    if (this.timer) clearTimeout(this.timer);
+  }
+
+  private async fetchOpenSky() {
+    const clientId = this.env.OPENSKY_CLIENT_ID?.trim();
+    const secret = this.env.OPENSKY_CLIENT_SECRET?.trim();
+    if (Boolean(clientId) !== Boolean(secret)) {
+      throw new OpenSkyAuthError("OpenSky OAuth needs both OPENSKY_CLIENT_ID and OPENSKY_CLIENT_SECRET");
+    }
+    const request = async () => {
+      const token = clientId && secret ? await this.openSkyToken(clientId, secret) : undefined;
+      return upstream(OPENSKY_URL, { headers: token ? { Authorization: "Bearer " + token } : {} });
+    };
+    let res: Response;
+    try {
+      res = await request();
+    } catch (err) {
+      if (!(err instanceof UpstreamError) || err.status !== 401) throw err;
+      if (!clientId || !secret) throw new OpenSkyAuthError("OpenSky rejected anonymous access (HTTP 401). Configure an OAuth API client.");
+      this.accessToken = undefined;
+      try { res = await request(); }
+      catch (retry) {
+        if (retry instanceof UpstreamError && retry.status === 401) {
+          this.accessToken = undefined;
+          throw new OpenSkyAuthError("OpenSky states endpoint rejected the renewed bearer token (HTTP 401)");
+        }
+        throw retry;
+      }
+    }
+    const data = (await res.json()) as { time: number; states: OpenSkyState[] | null };
+    const out: Entity[] = [];
+    for (const s of data.states ?? []) {
+      if (!Array.isArray(s) || !/^[0-9a-f]{6}$/i.test(s[0])) continue;
+      const lon = s[5], lat = s[6];
+      if (lon == null || lat == null || s[8] || !Number.isFinite(lon) || !Number.isFinite(lat) || Math.abs(lat) > 90 || Math.abs(lon) > 180) continue;
+      out.push({
+        id: `ac:${s[0].toLowerCase()}`, type: "aircraft", name: (s[1] ?? "").trim() || s[0].toUpperCase(),
+        lat, lon, alt: s[13] ?? s[7] ?? 0, heading: s[10] ?? 0, speed: s[9] ?? 0,
+        ts: (s[3] ?? data.time) * 1000,
+        meta: { country: s[2], verticalRate: s[11], squawk: s[14], icao24: s[0], source: "OpenSky" },
+      });
+    }
+    const fresh = newest(out.filter(row => Number.isFinite(row.ts) && row.ts >= Date.now() - MAX_AGE_MS));
+    if (!fresh.length) throw new Error("OpenSky returned no usable airborne position records");
+    this.snapshot = fresh;
+    this.status = { ok: true, count: fresh.length, lastUpdate: Date.now(), note: "OpenSky live global snapshot" };
+  }
+
+  private async openSkyToken(clientId: string, secret: string) {
+    if (this.accessToken && this.accessToken.expiresAt > Date.now()) return this.accessToken.value;
+    try {
+      const response = await upstream(OPENSKY_TOKEN_URL, {
+        method: "POST", body: new URLSearchParams({ grant_type: "client_credentials", client_id: clientId, client_secret: secret }),
+      });
+      const token = await response.json() as { access_token?: string; expires_in?: number };
+      if (!token.access_token) throw new OpenSkyAuthError("OpenSky OAuth returned no access token");
+      this.accessToken = { value: token.access_token, expiresAt: Date.now() + Math.max(5, (token.expires_in ?? 60) - 30) * 1000 };
+      return token.access_token;
+    } catch (err) {
+      if (err instanceof UpstreamError && [400, 401, 403].includes(err.status)) {
+        throw new OpenSkyAuthError(`OpenSky OAuth rejected the API client (HTTP ${err.status}). Check or replace its client ID and secret.`);
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Unauthenticated regional fallback. Each query covers at most 250 NM;
+   * configure additional centers for other areas in ADSBLOL_REGIONS.
+   */
+  private async fetchAdsbLol() {
+    const found = new Map<string, Entity>();
+    const successful: string[] = [];
+    const failures: string[] = [];
+    await Promise.all(this.regions.slice(0, 12).map(async (region) => {
+      const url = `https://api.adsb.lol/v2/point/${region.lat}/${region.lon}/${region.radiusNm}`;
+      try {
+        const res = await upstream(url, { headers: { Accept: "application/json" } });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json() as { ac?: AdsbAircraft[] };
+        successful.push(region.label);
+        for (const a of data.ac ?? []) {
+          if (!a?.hex || !/^[0-9a-f]{6}$/i.test(a.hex) || a.alt_baro === "ground" || !Number.isFinite(a.lat) || !Number.isFinite(a.lon) || Math.abs(a.lat!) > 90 || Math.abs(a.lon!) > 180) continue;
+          const altFeet = typeof a.alt_baro === "number" ? a.alt_baro : (a.alt_geom ?? 0);
+          const knots = Number(a.gs ?? 0);
+          const id = `ac:${a.hex.toLowerCase()}`;
+          const ts = Date.now() - Math.max(0, Number(a.seen_pos ?? a.seen ?? NaN)) * 1000;
+          if (!Number.isFinite(ts) || ts < Date.now() - MAX_AGE_MS || (found.get(id)?.ts ?? 0) >= ts) continue;
+          found.set(id, {
+            id, type: "aircraft", name: (a.flight ?? "").trim() || a.hex.toUpperCase(),
+            lat: a.lat!, lon: a.lon!, alt: Math.max(0, altFeet) * 0.3048,
+            heading: Number(a.track ?? 0), speed: Math.max(0, knots) * 0.514444,
+            ts,
+            meta: { icao24: a.hex.toLowerCase(), squawk: a.squawk ?? null, aircraftType: a.t ?? null,
+              registration: a.r ?? null, category: a.category ?? null, source: "ADSB.lol" },
+          });
+        }
+      } catch (error) {
+        failures.push(`${region.label}: ${(error as Error).message}`);
+      }
+    }));
+    if (!successful.length) throw new Error(`All ADSB.lol regions failed (${failures.join("; ")})`);
+    this.snapshot = newest([...found.values(), ...this.entities]);
+    const partial = failures.length ? `; failed regions: ${failures.join("; ")}` : "";
+    this.status = { ok: true, count: this.snapshot.length, lastUpdate: Date.now(),
+      note: `ADSB.lol regional coverage · successful: ${successful.join(", ")} · up to 250 NM per center${partial}` };
+  }
+}
