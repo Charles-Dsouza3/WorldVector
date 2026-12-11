@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@mapbox/vector-tile": "^3.0.0",
+    "@vercel/analytics": "^2.0.1",
     "globe.gl": "^2.46.2",
     "leaflet": "^1.9.4",
     "next": "16.5.1",
