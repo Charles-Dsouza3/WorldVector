@@ -39,11 +39,17 @@ Configure `STREAM_ACCESS_TOKEN` for the stream, agent and alert acknowledgements
 
 Use a dedicated Valhalla instance or licensed endpoint if the service receives sustained traffic. Verify coverage, terms and map attribution for each provider in the deployment's intended region and use case. Monitor `/health`, log events `provider_failure` and `history_storage_unavailable`, and verify traffic through the external TLS endpoint before cutover.
 
-## ADSB.lol aircraft
+## Aircraft providers
 
-Set `ADSBLOL_API_KEY` in `server/.env` locally or in the Render API service's environment. The backend sends it as the `x-api-key` header. `AIRCRAFT_PROVIDER=auto` tries OpenSky first and uses ADSB.lol if OpenSky is unavailable. Set `AIRCRAFT_PROVIDER=adsblol` to use ADSB.lol directly.
+Set `ADSBLOL_API_KEY` in `server/.env` locally or in the Render API service's environment. The backend sends it as the `x-api-key` header. `AIRCRAFT_PROVIDER=auto` tries OpenSky first and uses ADSB.lol if OpenSky is unavailable. Set `AIRCRAFT_PROVIDER=adsblol` to skip OpenSky.
 
 Each configured center in `ADSBLOL_REGIONS` costs one request per refresh and covers up to 250 nautical miles. For continuous use, estimate daily requests as `centers × 86400 / ADSBLOL_POLL_SECONDS`. Match the interval and region count to your key's quota. Longer intervals can leave gaps as old reports expire. WorldVector observes the provider's `Retry-After` cooldown after HTTP 429. [ADSB.lol authentication and limits](https://www.adsb.lol/docs/open-data/api)
+
+### AirLabs worldwide fallback
+
+Set `AIRLABS_API_KEY` in `server/.env` locally or in Render's backend environment. AirLabs is used when the earlier providers have no usable aircraft positions. The backend makes one unfiltered request and shares the result across viewers. It keeps the key server-side.
+
+`AIRLABS_POLL_SECONDS` defaults to 3600 and accepts values from 3600 to 86400. One continuously running instance at the default makes up to 744 scheduled calls in a 31-day month. Count cold starts, concurrent instances, and any other use of the same key separately. The backend honors HTTP Retry-After and retains a successful snapshot for up to two polling intervals. The globe labels these positions as a snapshot and leaves them out of recorded trails. [AirLabs flight API](https://airlabs.co/docs/flights)
 
 ## Kpler AIS
 

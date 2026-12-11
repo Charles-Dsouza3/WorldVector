@@ -142,6 +142,63 @@ it("sends the ADSB.lol key only to its regional endpoint and honors long cooldow
   }
 });
 
+it("falls back to a shared AirLabs worldwide snapshot and respects its hourly polling interval", async () => {
+  vi.useFakeTimers();
+  const now = Date.now();
+  const request = vi.fn(async (value: string, _options?: RequestInit) => {
+    const url = new URL(value);
+    if (url.hostname === "opensky-network.org" || url.hostname === "api.adsb.lol") {
+      return new Response(null, { status: 429, headers: { "Retry-After": "86400" } });
+    }
+    return Response.json({ response: [
+      { hex: "AB1234", lat: 40, lng: -74, speed: 720, alt: 9000, updated: Date.now() / 1000 },
+      { aircraft_icao: "A320", lat: -34, lng: 151, dir: 220 },
+      { hex: "cd5678", lat: 51, lng: 0, status: "landed" },
+      { hex: "ef1234", lat: 91, lng: 0 },
+    ] });
+  });
+  vi.stubGlobal("fetch", request);
+  const source = new AircraftSource(30_000, "10,20,100", { AIRLABS_API_KEY: "fixture" });
+  try {
+    await new Promise<void>(resolve => source.start(resolve));
+    expect(source.status).toMatchObject({ ok: true, count: 2, note: expect.stringContaining("AirLabs worldwide snapshot") });
+    expect(source.entities).toMatchObject([
+      { id: "ac:ab1234", lon: -74, speed: 200, alt: 9000, ts: now, meta: { source: "AirLabs" } },
+      { id: expect.stringMatching(/^ac:airlabs:/), lon: 151, name: "A320", meta: { timestampBasis: "snapshot fetch" } },
+    ]);
+    expect(request.mock.calls.map(([url]) => new URL(url).hostname))
+      .toEqual(["opensky-network.org", "api.adsb.lol", "airlabs.co"]);
+    const [url, init] = request.mock.calls[2];
+    expect(new URL(url).searchParams.toString()).toBe("api_key=fixture");
+    expect(init?.redirect).toBe("error");
+
+    const airLabsRequests = () => request.mock.calls.filter(([url]) => new URL(url).hostname === "airlabs.co");
+    await vi.advanceTimersByTimeAsync(3_599_000);
+    const intel = new Intelligence();
+    intel.refresh(source.entities);
+    expect(intel.entities()).toHaveLength(2);
+    expect((await intel.tracking.trail("ac:ab1234", now - 1000, Date.now(), 10)).points).toEqual([]);
+    expect(airLabsRequests()).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(airLabsRequests()).toHaveLength(2);
+  } finally {
+    source.stop();
+  }
+});
+
+it("keeps AirLabs on standby while ADSB.lol supplies aircraft", async () => {
+  const request = vi.fn(async (url: string) => url.includes("opensky-network.org")
+    ? new Response(null, { status: 503 })
+    : Response.json({ ac: [{ hex: "ab1234", lat: 10, lon: 20, seen_pos: 1 }] }));
+  vi.stubGlobal("fetch", request);
+  const source = new AircraftSource(30_000, "10,20,100", { AIRLABS_API_KEY: "fixture" });
+  await new Promise<void>(resolve => source.start(resolve));
+  source.stop();
+  expect(source.entities[0].meta?.source).toBe("ADSB.lol");
+  expect(source.providers.AirLabs).toMatchObject({ ok: false, note: "Worldwide snapshot standby" });
+  expect(request).toHaveBeenCalledTimes(2);
+});
+
 it("labels Open-Meteo current values and hourly estimates as model forecasts", async () => {
   vi.stubGlobal("fetch", vi.fn(async () => Response.json({
     current: { time: "2026-12-08T00:00", temperature_2m: 10 },

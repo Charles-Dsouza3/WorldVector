@@ -199,7 +199,8 @@ async function runTool(
       out.notes.push(summary);
       const sources = Object.entries(sourceCounts).map(([source, count]) => source + " (" + count + ")");
       const reply = summary + (sources.length ? " Reporting sources: " + sources.join(", ") + "." : "") +
-        " The count covers positions available in the tracking snapshot.";
+        " The count covers positions available in the tracking snapshot." +
+        (sourceCounts.AirLabs ? " AirLabs positions are cached from " + (status?.aircraft?.lastUpdate ? new Date(status.aircraft.lastUpdate).toISOString() : "the last provider fetch") + "." : "");
       return withEvidence(out, "count_in_region", reply, { region: region.label, layer, scope, count: rows.length, snapshotUtc, sourceCounts, coverage });
     }
     case "filter_entities": {
@@ -438,7 +439,7 @@ async function runTool(
     case "provider_health": {
       const sources = providerSnapshot(deps.sources?.());
       const categories: Record<string, string[]> = {
-        aircraft: ["aircraft", "OpenSky", "ADSB.lol"], maritime: [KPLER_SOURCE],
+        aircraft: ["aircraft", "OpenSky", "ADSB.lol", "AirLabs"], maritime: [KPLER_SOURCE],
         firms: ["NASA FIRMS"],
       };
       const category = typeof args.category === "string" ? args.category : "";

@@ -21,13 +21,15 @@ export class Intelligence {
 
   refresh(candidates: Entity[], now = Date.now()) {
     const entities = newest(candidates.filter(e => validPoint(e) && e.ts <= now + 30_000 &&
-      now - e.ts <= (e.type === "ship" ? this.shipMaxAgeMs : 120_000) && [e.alt, e.speed, e.heading].every(Number.isFinite)));
+      (typeof e.meta?.snapshotExpiresAt === "number" ? now < e.meta.snapshotExpiresAt :
+        now - e.ts <= (e.type === "ship" ? this.shipMaxAgeMs : 120_000)) &&
+      [e.alt, e.speed, e.heading].every(Number.isFinite)));
     const maxAge = { earthquakes: 86_400_000, wildfires: 86_400_000, storms: 2_592_000_000, disasters: 2_592_000_000, weather: 1_800_000 };
     const events = newest([...this.feeds.flatMap(f => f.rows), ...this.weather.values()]
       .filter(e => e.ts <= now + 300_000 && now - e.ts <= maxAge[e.layer] && validPoint(e)));
     this.movement = new SpatialIndex(entities);
     this.environment = new SpatialIndex(events);
-    this.tracking.capture(entities, events, now);
+    this.tracking.capture(entities.filter(entity => entity.meta?.snapshotFetchedAt === undefined), events, now);
   }
 
   providers(): Record<string, SourceStatus> {

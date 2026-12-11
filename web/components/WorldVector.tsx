@@ -492,6 +492,8 @@ export default function WorldVector() {
 
   const down = !demo && connection !== "live";
   const aircraftNote = !sources.aircraft?.ok ? sources.aircraft?.note :
+    sources.aircraft.note?.startsWith("AirLabs") ? "AirLabs worldwide snapshot. Last fetched " +
+      new Date(sources.aircraft.lastUpdate ?? 0).toLocaleString() + "." :
     sources.OpenSky?.ok === false && sources["ADSB.lol"]?.ok ? "Regional aircraft coverage via ADSB.lol." : undefined;
   const visibleSources = showOpenWaters && openWatersStatus ? { ...sources, [OPEN_WATERS_NAME]: openWatersStatus } : sources;
 

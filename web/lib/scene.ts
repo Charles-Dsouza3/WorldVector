@@ -528,7 +528,7 @@ export class Scene {
     this.sc.set(k, k, k);
     for (let i = 0; i < n; i++) {
       const { e, q } = recs[i];
-      const dt = e.type === "ship" ? 0 : Math.max(0, Math.min(MAX_DEAD_RECKON_S, (now - e.ts) / 1000));
+      const dt = e.type === "ship" || e.meta?.snapshotFetchedAt !== undefined ? 0 : Math.max(0, Math.min(MAX_DEAD_RECKON_S, (now - e.ts) / 1000));
       const p = advance(e.lat, e.lon, e.heading, e.speed, dt);
       const c = this.globe.getCoords(p.lat, p.lon, layer === "aircraft" ? aircraftAltFrac(e.alt) : 0.002);
       this.v3.set(c.x, c.y, c.z);
@@ -647,9 +647,10 @@ export class Scene {
     const rec = this.index.get(this.selectedId)?.rec ?? this.lastKnown;
     if (!rec) return null;
     const e = rec.e;
-    const expiresAt = e.type === "ship" && typeof e.meta?.expiresAt === "number" ? e.meta.expiresAt : e.ts + LOST_AFTER_MS;
+    const expiresAt = typeof e.meta?.snapshotExpiresAt === "number" ? e.meta.snapshotExpiresAt :
+      e.type === "ship" && typeof e.meta?.expiresAt === "number" ? e.meta.expiresAt : e.ts + LOST_AFTER_MS;
     if (expiresAt < now) return null;
-    const dt = e.type === "ship" ? 0 : Math.max(0, Math.min(MAX_DEAD_RECKON_S, (now - e.ts) / 1000));
+    const dt = e.type === "ship" || e.meta?.snapshotFetchedAt !== undefined ? 0 : Math.max(0, Math.min(MAX_DEAD_RECKON_S, (now - e.ts) / 1000));
     const p = advance(e.lat, e.lon, e.heading, e.speed, dt);
     const extra: Record<string, string> = {};
     if (e.type === "aircraft") {
@@ -666,6 +667,10 @@ export class Scene {
     if (e.meta?.aisSource) extra["AIS reception"] = String(e.meta.aisSource);
     extra.Position = fmtCoord(p.lat, p.lon);
     if (this.sampleTime !== undefined) extra["Sample time"] = new Date(e.ts).toISOString();
+    else if (typeof e.meta?.snapshotFetchedAt === "number") {
+      extra["Snapshot fetched"] = new Date(e.meta.snapshotFetchedAt).toISOString();
+      if (e.meta.timestampBasis === "provider report") extra["Last reported"] = new Date(e.ts).toISOString();
+    }
     else if (e.type === "ship") extra["Last reported"] = new Date(e.ts).toISOString();
     else extra["Last report"] = `${Math.max(0, Math.round((now - e.ts) / 1000))}s ago`;
     return {

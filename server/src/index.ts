@@ -85,7 +85,11 @@ function snapshot(bounds?: Bounds, enabled?: Set<StreamLayer>, cap = 12000) {
     const ships = entities.filter(e => e.type === "ship");
     const planes = entities.filter(e => e.type === "aircraft");
     const shipCount = Math.min(ships.length, Math.max(Math.floor(cap / 2), cap - planes.length));
-    entities = [...planes.slice(0, cap - shipCount), ...ships.slice(0, shipCount)];
+    const planeCount = Math.min(planes.length, cap - shipCount);
+    const selectedPlanes = planes.length > planeCount && planes[0]?.meta?.snapshotFetchedAt !== undefined
+      ? Array.from({ length: planeCount }, (_, index) => planes[Math.floor(index * planes.length / planeCount)])
+      : planes.slice(0, planeCount);
+    entities = [...selectedPlanes, ...ships.slice(0, shipCount)];
   }
   return { kind: "snapshot", at: Date.now(), entities,
     events: intel.events(bounds, enabled).sort((a, b) => b.ts - a.ts).slice(0, 750) };
