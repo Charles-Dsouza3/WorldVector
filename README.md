@@ -2,16 +2,7 @@
 
 WorldVector is a Next.js and Three.js globe with a Node.js, Express and WebSocket backend. It combines public aircraft and vessel reports, propagated satellites, natural events, weather forecasts, route planning and a Groq-backed tool assistant.
 
-## Portfolio demo
-
-Run `npm ci` and `npm run dev` in `web`, then open `http://localhost:3000/?demo=1`. The sample mode runs in the browser with simulated aircraft, vessels and earthquakes. It needs only the web app.
-
-1. Watch the 3D opening fly-in. **Skip intro** and **Replay intro** control the animation, and the site honors reduced-motion settings.
-2. Choose **Air traffic** to see reported positions grouped by H3 hexagon. The legend shows the number of aircraft in each cell. Select a cell to zoom in.
-3. Search for **DX101**, load its sample trail, scrub the replay, and download the CSV. It includes UTC timestamps, coordinates and the sample source.
-4. Use **Saved views** to restore a camera and its layers on the same device, or **Share view** to copy a reproducible link. A demo link opens in sample mode.
-
-Use **Live globe** to switch to connected providers, satellite propagation, route planning and the assistant.
+*Live demo:* <https://empathix-ai.vercel.app/>
 
 ## Run locally
 
