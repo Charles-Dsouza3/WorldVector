@@ -32,6 +32,7 @@ export interface Tle {
   line1: string;
   line2: string;
   group: string;
+  source?: "CelesTrak" | "AMSAT";
 }
 
 /** What the scene knows about anything it can draw / select. */

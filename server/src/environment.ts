@@ -82,10 +82,15 @@ async function eonetRows(): Promise<GeoEvent[]> {
   });
 }
 
-async function gdacsRows(): Promise<GeoEvent[]> {
-  const body = await (await upstream("https://www.gdacs.org/gdacsapi/api/Events/geteventlist/SEARCH")).json() as { features?: Feature[] };
+async function gdacsFeatures(host: string): Promise<Feature[]> {
+  const body = await (await upstream(`https://${host}/gdacsapi/api/Events/geteventlist/SEARCH`)).json() as { features?: Feature[] };
   if (!Array.isArray(body.features)) throw new Error("Invalid GDACS payload");
-  return body.features.flatMap(f => {
+  return body.features;
+}
+
+export async function gdacsRows(): Promise<GeoEvent[]> {
+  const features = await gdacsFeatures("www.gdacs.org").catch(() => gdacsFeatures("data.gdacs.org"));
+  return features.flatMap(f => {
     const p = f.properties;
     const point = f.geometry?.type === "Point" ? coordinates(f.geometry.coordinates) : undefined;
     if (!p?.eventid || !point || !p.eventtype) return [];

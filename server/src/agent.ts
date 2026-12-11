@@ -168,7 +168,7 @@ async function runTool(
       const e = matches[0];
       out.actions.push({ type: "select", id: e.id, label: e.name });
       out.notes.push(`Selected ${e.name}.`);
-      return JSON.stringify({ match: e, scope: "Current snapshot or CelesTrak catalog", snapshotUtc: new Date().toISOString() });
+      return JSON.stringify({ match: e, scope: "Current snapshot or satellite catalog", snapshotUtc: new Date().toISOString() });
     }
     case "count_in_region": {
       const place = String(args.place ?? "");
@@ -376,14 +376,14 @@ async function runTool(
         position: position && { lat: position.lat, lon: position.lon, heightKm: position.heightKm,
           calculatedForUtc: new Date(position.ts).toISOString() },
       }));
-      const header = "CelesTrak orbital elements · SGP4 propagation by WorldVector";
+      const header = "Orbital elements · SGP4 propagation by WorldVector";
       const reply = results.length ? header + "\n" + results.slice(0, 5).map(row =>
-        "- " + row.name + " (" + row.id + ") · period " + row.periodMinutes.toFixed(1) + " min · element epoch " +
+        "- " + row.name + " (" + row.id + ") · " + row.source + " · period " + row.periodMinutes.toFixed(1) + " min · element epoch " +
         row.elementEpochUtc + " (" + row.ageHours.toFixed(1) + " h old)" + (row.position ?
           " · calculated for " + row.position.calculatedForUtc + " at " + row.position.lat.toFixed(3) + ", " +
           row.position.lon.toFixed(3) + " and " + row.position.heightKm.toFixed(1) + " km altitude" : " · propagated position unavailable")).join("\n")
-        : "No matching object in the available CelesTrak catalog for " + args.query + ".";
-      return withEvidence(out, name, reply, { source: "CelesTrak orbital elements", positionMethod: "SGP4 propagation by WorldVector",
+        : "No matching object in the available satellite catalog for " + args.query + ".";
+      return withEvidence(out, name, reply, { sources: [...new Set(results.map(row => row.source))], positionMethod: "SGP4 propagation by WorldVector",
         catalogAvailable: deps.satellites().length > 0, results });
     }
     case "track_history": {

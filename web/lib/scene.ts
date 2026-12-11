@@ -638,7 +638,7 @@ export class Scene {
         altKm: s.heightKm,
         speedKmh: s.speedKmh,
         heading: null,
-        extra: { Group: s.o.group, "NORAD ID": s.o.id.slice(4), Source: "CelesTrak · propagated",
+        extra: { Group: s.o.group, "NORAD ID": s.o.id.slice(4), Source: s.o.source + " · propagated",
           "Period": (2 * Math.PI / s.o.satrec.no).toFixed(1) + " min",
           "Element epoch": new Date((s.o.satrec.jdsatepoch - 2440587.5) * 86400000).toISOString() },
       };

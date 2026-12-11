@@ -11,7 +11,7 @@ export function orbit(tle: Tle) {
   const record = twoline2satrec(tle.line1, tle.line2);
   const epoch = epochOf(tle);
   return {
-    id: "sat:" + record.satnum.trim(), name: tle.name, group: tle.group, source: "CelesTrak",
+    id: "sat:" + record.satnum.trim(), name: tle.name, group: tle.group, source: tle.source,
     record, epoch, ageHours: (Date.now() - epoch) / 3_600_000, periodMinutes: 2 * Math.PI / record.no,
   };
 }

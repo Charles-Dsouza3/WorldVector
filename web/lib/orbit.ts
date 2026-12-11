@@ -5,6 +5,7 @@ export interface Orbiter {
   id: string;
   name: string;
   group: string;
+  source: string;
   satrec: satellite.SatRec;
 }
 
@@ -22,7 +23,7 @@ export function buildOrbiters(tles: Tle[]): Orbiter[] {
       const satrec = satellite.twoline2satrec(t.line1, t.line2);
       // NORAD catalog number sits at columns 3-7 of line 1
       const id = `sat:${t.line1.slice(2, 7).trim()}`;
-      out.push({ id, name: t.name, group: t.group, satrec });
+      out.push({ id, name: t.name, group: t.group, source: t.source ?? "CelesTrak", satrec });
     } catch {
       /* skip malformed TLE */
     }

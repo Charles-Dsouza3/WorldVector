@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { distanceKm, newest, parseBounds, SpatialIndex } from "../src/geo.js";
-import { firmsRows, weatherAt } from "../src/environment.js";
+import { firmsRows, gdacsRows, weatherAt } from "../src/environment.js";
 import { PollFeed, upstream } from "../src/providers.js";
 import { Tracking } from "../src/tracking.js";
 import { toolArguments, handleCommand } from "../src/agent.js";
@@ -31,6 +31,41 @@ it("normalizes FIRMS timestamps and drops invalid and repeated detections", () =
   expect(rows[0]).toMatchObject({ ts: Date.parse("2026-12-08T00:30Z"), freshness: "delayed", source: "NASA FIRMS" });
   expect(() => firmsRows("Invalid key")).toThrow();
 });
+
+it("uses the GDACS data host when its primary GeoJSON feed fails", async () => {
+  const fetch = vi.fn()
+    .mockResolvedValueOnce(Response.json({ error: "Unexpected response" }))
+    .mockResolvedValueOnce(Response.json({ features: [{
+      geometry: { type: "Point", coordinates: [72, 19] },
+      properties: { eventid: 23, eventtype: "FL", name: "Flood", fromdate: "2026-12-10" },
+    }] }));
+  vi.stubGlobal("fetch", fetch);
+
+  expect(await gdacsRows()).toMatchObject([{ id: "gdacs:FL:23", source: "GDACS", lat: 19, lon: 72 }]);
+  expect(fetch).toHaveBeenNthCalledWith(2,
+    "https://data.gdacs.org/gdacsapi/api/Events/geteventlist/SEARCH", expect.anything());
+});
+
+it("uses one AMSAT fetch for both unavailable CelesTrak groups and retains attribution", async () => {
+  const iss = [
+    "ISS (ZARYA)",
+    "1 25544U 98067A   26344.55044189  .00007326  00000-0  13703-3 0  9990",
+    "2 25544  51.6301 145.6523 0007214 116.1012 244.0720 15.49825926599141",
+  ].join("\n");
+  const fetch = vi.fn(async (url: string) => {
+    if (url.includes("celestrak.org")) return new Response("Unavailable", { status: 503 });
+    return new Response(iss);
+  });
+  vi.stubGlobal("fetch", fetch);
+
+  const { getTles, cachedTles } = await import("../src/satellites.js");
+  const catalog = await getTles(["stations", "visual"]);
+  expect(catalog).toMatchObject([{ name: "ISS (ZARYA)", group: "stations", source: "AMSAT" }]);
+  expect(cachedTles()).toEqual(catalog);
+  expect(fetch).toHaveBeenCalledTimes(3);
+  expect(fetch).toHaveBeenLastCalledWith("https://www.amsat.org/tle/current/nasabare.txt", expect.anything());
+});
+
 
 it("backs off a failed provider and keeps its last valid rows", async () => {
   vi.useFakeTimers();
