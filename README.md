@@ -2,7 +2,7 @@
 
 WorldVector is a Next.js and Three.js globe with a Node.js, Express and WebSocket backend. It combines public aircraft and vessel reports, propagated satellites, natural events, weather forecasts, route planning and a Groq-backed tool assistant.
 
-*Live demo:* <https://empathix-ai.vercel.app/>
+*Live demo:* <https://world-vector.vercel.app/>
 
 ## Run locally
 
