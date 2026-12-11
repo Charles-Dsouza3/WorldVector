@@ -4,12 +4,12 @@
 
 1. Push this project to a GitHub repository named `worldvector`. Keep local environment files out of Git.
 2. In Vercel, import the repository as a Next.js project. Set the root directory to `web` and use Node.js 24. Open the production URL with `/?demo=1` to verify the sample globe.
-3. Create a Render PostgreSQL database and a Node web service in the same region. The backend service uses the `server` root directory, `npm ci --include=dev && npm run build` as its build command, `npm start` as its start command and `/health` as its health check.
-4. Run the migrations below from your laptop using Render’s external database URL. Set the Render backend’s `DATABASE_URL` to the internal database URL, and set `CORS_ORIGIN` to the exact Vercel production origin. Render supplies `PORT`.
+3. Create a Node web service in Render and select an instance region near your Neon database. The backend service uses the `server` root directory, `npm ci --include=dev && npm run build` as its build command, `npm start` as its start command and `/health` as its health check.
+4. In Neon, open Connect, select the branch and database you migrated, and turn off connection pooling to copy the direct connection string. If the database is new, apply the migrations below from your laptop using that URL. Set `DATABASE_URL` on the Render service to the complete Neon URL and set `CORS_ORIGIN` to the exact Vercel production origin. Render supplies `PORT`.
 5. Set the live provider credentials from `server/.env.example` on Render. Use the [Kpler AIS settings](#kpler-ais) for maritime feeds. Enter the backend origin on Vercel as `NEXT_PUBLIC_SERVER_URL` and redeploy the frontend.
 6. Check that Render’s `/health` reports `"storage":"postgres"`. Open the production globe and verify the stream connects. Share the `/?demo=1` link with users who do not need the live token.
 
-[Vercel build configuration](https://vercel.com/docs/builds/configure-a-build) · [Render Web Services](https://render.com/docs/web-services) · [Render database connection URLs](https://render.com/docs/postgresql-creating-connecting)
+[Vercel build configuration](https://vercel.com/docs/builds/configure-a-build) · [Render Web Services](https://render.com/docs/web-services) · [Neon connection strings](https://neon.com/docs/connect/connect-from-any-app)
 
 ## Database
 
@@ -38,6 +38,12 @@ Run the server and web start commands as separate supervised processes. Put both
 Configure `STREAM_ACCESS_TOKEN` for the stream, agent and alert acknowledgements. The token is entered in the browser when the stream reports LOCKED. For private deployments, protect both origins and all HTTP reads with your gateway or identity proxy. Configure gateway quotas as well, since the built-in rate counters and shared acknowledgements are local to a deployment.
 
 Use a dedicated Valhalla instance or licensed endpoint if the service receives sustained traffic. Verify coverage, terms and map attribution for each provider in the deployment's intended region and use case. Monitor `/health`, log events `provider_failure` and `history_storage_unavailable`, and verify traffic through the external TLS endpoint before cutover.
+
+## ADSB.lol aircraft
+
+Set `ADSBLOL_API_KEY` in `server/.env` locally or in the Render API service's environment. The backend sends it as the `x-api-key` header. `AIRCRAFT_PROVIDER=auto` tries OpenSky first and uses ADSB.lol if OpenSky is unavailable. Set `AIRCRAFT_PROVIDER=adsblol` to use ADSB.lol directly.
+
+Each configured center in `ADSBLOL_REGIONS` costs one request per refresh and covers up to 250 nautical miles. For continuous use, estimate daily requests as `centers × 86400 / ADSBLOL_POLL_SECONDS`. Match the interval and region count to your key's quota. Longer intervals can leave gaps as old reports expire. WorldVector observes the provider's `Retry-After` cooldown after HTTP 429. [ADSB.lol authentication and limits](https://www.adsb.lol/docs/open-data/api)
 
 ## Kpler AIS
 

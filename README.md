@@ -48,7 +48,7 @@ Open `http://localhost:3000`. Public data loads when upstream providers are reac
 | Source | Coverage and freshness |
 | --- | --- |
 | OpenSky | Airborne network state vectors. Coverage varies by available receivers and account quota. OAuth client credentials are supported. |
-| ADSB.lol | Regional aircraft fallback. Five Indian metro areas by default and up to 250 NM per configured center. |
+| ADSB.lol | Regional aircraft fallback or standalone provider. Five Indian metro areas by default and up to 250 NM per configured center. Set `ADSBLOL_API_KEY` for authenticated requests. [Setup and polling limits](docs/DEPLOYMENT.md#adsblol-aircraft) |
 | Kpler AIS | Latest Vessel Information WFS. A global terrestrial and satellite entitlement supplies sampled vessel positions across world sectors. WorldVector displays the actual report time and reception source. See [Kpler AIS setup](docs/DEPLOYMENT.md#kpler-ais). |
 | Open Waters AIS | Browser-side vessel tiles when Kpler is unavailable. Tiles cover the selected map area and thin markers at wide zoom levels. Available ships depend on receiver coverage and report age. [Open Waters sources and licenses](https://openwaters.io/ais/#license) |
 | CelesTrak | Space stations and visual groups load by default. The TLE endpoint can also request Starlink. Positions and passes are calculations using cached elements. |

@@ -4,12 +4,12 @@ export class UpstreamError extends Error {
   constructor(readonly status: number, readonly retryMs: number) { super("HTTP " + status); }
 }
 
-export async function upstream(url: string, init?: RequestInit): Promise<Response> {
+export async function upstream(url: string, init?: RequestInit, maxRetryMs = 3_600_000): Promise<Response> {
   const res = await fetch(url, { signal: AbortSignal.timeout(12_000), ...init });
   if (!res.ok) {
     const raw = res.headers.get("retry-after");
     const delay = raw === null ? 0 : /^\d+$/.test(raw) ? Number(raw) * 1000 : Date.parse(raw) - Date.now();
-    throw new UpstreamError(res.status, Math.min(3_600_000, Math.max(0, delay || 0)));
+    throw new UpstreamError(res.status, Math.min(maxRetryMs, Math.max(0, delay || 0)));
   }
   return res;
 }

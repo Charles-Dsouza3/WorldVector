@@ -80,6 +80,33 @@ it("distinguishes rejected OpenSky OAuth credentials from a regional coverage ga
   expect(request).toHaveBeenCalledTimes(2);
 });
 
+it("sends the ADSB.lol key only to its regional endpoint and honors long cooldowns", async () => {
+  vi.useFakeTimers();
+  let source: AircraftSource | undefined;
+  try {
+    const request = vi.fn(async (_url: string, _options?: RequestInit) =>
+      new Response(null, { status: 429, headers: { "Retry-After": "7200" } }));
+    vi.stubGlobal("fetch", request);
+    source = new AircraftSource(30_000, "10,20,100", {
+      AIRCRAFT_PROVIDER: "adsblol", ADSBLOL_API_KEY: "fixture-key",
+    });
+    await new Promise<void>(resolve => source!.start(resolve));
+    expect(request).toHaveBeenCalledTimes(1);
+    const [url, options] = request.mock.calls[0];
+    expect(url).toBe("https://api.adsb.lol/v2/point/10/20/100");
+    expect(new Headers(options?.headers).get("x-api-key")).toBe("fixture-key");
+    expect(options?.redirect).toBe("error");
+    expect(source.status.note).toContain("retrying in 7200s");
+    await vi.advanceTimersByTimeAsync(7_199_000);
+    expect(request).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(request).toHaveBeenCalledTimes(2);
+  } finally {
+    source?.stop();
+    vi.useRealTimers();
+  }
+});
+
 it("labels Open-Meteo current values and hourly estimates as model forecasts", async () => {
   vi.stubGlobal("fetch", vi.fn(async () => Response.json({
     current: { time: "2026-12-08T00:00", temperature_2m: 10 },

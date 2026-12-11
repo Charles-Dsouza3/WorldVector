@@ -53,6 +53,10 @@ export class AircraftSource {
   private backoffMs = 0;
   private stopped = true;
   private primaryRetryAt = 0;
+  private adsbNextAt = 0;
+  private readonly adsbOnly: boolean;
+  private readonly adsbPollMs: number;
+  private readonly adsbKey?: string;
   private accessToken?: { value: string; expiresAt: number };
   readonly providers: Record<string, SourceStatus> = {
     OpenSky: { ok: false, count: 0, lastUpdate: null, note: "Waiting for provider" },
@@ -66,52 +70,65 @@ export class AircraftSource {
     private env: NodeJS.ProcessEnv = process.env,
   ) {
     this.regions = parseRegions(regions);
+    this.adsbOnly = this.env.AIRCRAFT_PROVIDER?.trim().toLowerCase() === "adsblol";
+    this.adsbKey = this.env.ADSBLOL_API_KEY?.trim() || undefined;
+    const pollSeconds = Number(this.env.ADSBLOL_POLL_SECONDS);
+    this.adsbPollMs = Number.isFinite(pollSeconds) && pollSeconds >= 30 ? Math.min(pollSeconds, 3600) * 1000 : intervalMs;
+    if (this.adsbOnly) this.providers.OpenSky.note = "Disabled by AIRCRAFT_PROVIDER=adsblol";
   }
 
   start(onUpdate: () => void) {
     const tick = async () => {
-      try {
-        if (Date.now() < this.primaryRetryAt) throw new Error("OpenSky cooldown");
-        await this.fetchOpenSky();
-        if (this.stopped) return;
-        this.providers.OpenSky = this.status;
-        this.backoffMs = 0;
-        onUpdate();
-      } catch (err) {
-        if (this.stopped) return;
-        const primaryError = err instanceof UpstreamError || err instanceof OpenSkyAuthError
-          ? err.message : "OpenSky unavailable or empty";
-        if (Date.now() >= this.primaryRetryAt) {
-          this.primaryRetryAt = Date.now() + Math.max(60_000, err instanceof UpstreamError
-            ? err.retryMs || (err.status === 429 ? 300_000 : 0) : 0);
-          this.providers.OpenSky = { ...this.providers.OpenSky, ok: false, note: primaryError };
-        }
-        try {
-          await this.fetchAdsbLol();
-          if (this.stopped) return;
-          this.providers["ADSB.lol"] = this.status;
-          this.backoffMs = 0;
-          this.status = {
-            ok: true, count: this.entities.length, lastUpdate: Date.now(),
-            note: `OpenSky unavailable (${primaryError}); ${this.status.note ?? "ADSB.lol regional fallback"}`,
-          };
-          onUpdate();
-        } catch (fallbackErr) {
-          if (this.stopped) return;
-          this.providers["ADSB.lol"] = { ...this.providers["ADSB.lol"], ok: false, note: "Regional fallback unavailable" };
-          this.backoffMs = Math.min((this.backoffMs || this.intervalMs) * 2, 5 * 60_000);
-          this.status = {
-            ...this.status, ok: false,
-            note: `${primaryError}; regional fallback failed: ${(fallbackErr as Error).message}; retrying in ${Math.round(this.backoffMs / 1000)}s`,
-          };
-          console.warn("[aircraft]", this.status.note);
-          onUpdate();
-        }
-      }
-      if (!this.stopped) this.timer = setTimeout(tick, this.intervalMs + this.backoffMs);
+      const primaryAvailable = !this.adsbOnly && await this.pollOpenSky();
+      if (this.stopped) return;
+      if (!primaryAvailable && Date.now() >= this.adsbNextAt) await this.pollAdsbLol();
+      if (this.stopped) return;
+      onUpdate();
+      const delay = this.adsbOnly ? Math.max(this.intervalMs, this.adsbNextAt - Date.now()) : this.intervalMs;
+      this.timer = setTimeout(tick, delay);
     };
+    if (!this.stopped) return;
     this.stopped = false;
     void tick();
+  }
+
+  private async pollOpenSky(): Promise<boolean> {
+    if (Date.now() < this.primaryRetryAt) return false;
+    try {
+      await this.fetchOpenSky();
+      if (this.stopped) return false;
+      this.providers.OpenSky = this.status;
+      return true;
+    } catch (err) {
+      if (this.stopped) return false;
+      const note = err instanceof UpstreamError || err instanceof OpenSkyAuthError
+        ? err.message : "OpenSky unavailable or empty";
+      this.primaryRetryAt = Date.now() + Math.max(60_000, err instanceof UpstreamError
+        ? err.retryMs || (err.status === 429 ? 300_000 : 0) : 0);
+      this.providers.OpenSky = { ...this.providers.OpenSky, ok: false, note };
+      return false;
+    }
+  }
+
+  private async pollAdsbLol() {
+    const primary = this.adsbOnly ? "" : `OpenSky unavailable (${this.providers.OpenSky.note}); `;
+    try {
+      const retryMs = await this.fetchAdsbLol();
+      if (this.stopped) return;
+      this.adsbNextAt = Date.now() + Math.max(this.adsbPollMs, retryMs);
+      this.providers["ADSB.lol"] = this.status;
+      this.backoffMs = 0;
+      this.status = { ...this.status, note: primary + this.status.note };
+    } catch (error) {
+      if (this.stopped) return;
+      const note = error instanceof Error ? error.message : "Unavailable";
+      this.backoffMs = Math.min((this.backoffMs || this.intervalMs) * 2, 5 * 60_000);
+      const delay = Math.max(this.adsbPollMs, this.backoffMs, error instanceof UpstreamError ? error.retryMs : 0);
+      this.adsbNextAt = Date.now() + delay;
+      this.providers["ADSB.lol"] = { ...this.providers["ADSB.lol"], ok: false, note };
+      this.status = { ...this.status, ok: false, note: `${primary}ADSB.lol ${note}; retrying in ${Math.ceil(delay / 1000)}s` };
+      console.warn("[aircraft]", this.status.note);
+    }
   }
 
   stop() {
@@ -183,18 +200,20 @@ export class AircraftSource {
   }
 
   /**
-   * Unauthenticated regional fallback. Each query covers at most 250 NM;
+   * Regional provider. Each query covers at most 250 NM;
    * configure additional centers for other areas in ADSBLOL_REGIONS.
    */
   private async fetchAdsbLol() {
     const found = new Map<string, Entity>();
     const successful: string[] = [];
     const failures: string[] = [];
+    let retryMs = 0;
+    const headers: Record<string, string> = { Accept: "application/json" };
+    if (this.adsbKey) headers["x-api-key"] = this.adsbKey;
     await Promise.all(this.regions.slice(0, 12).map(async (region) => {
       const url = `https://api.adsb.lol/v2/point/${region.lat}/${region.lon}/${region.radiusNm}`;
       try {
-        const res = await upstream(url, { headers: { Accept: "application/json" } });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const res = await upstream(url, { headers, redirect: "error" }, 86_400_000);
         const data = await res.json() as { ac?: AdsbAircraft[] };
         successful.push(region.label);
         for (const a of data.ac ?? []) {
@@ -214,13 +233,19 @@ export class AircraftSource {
           });
         }
       } catch (error) {
-        failures.push(`${region.label}: ${(error as Error).message}`);
+        if (error instanceof UpstreamError && error.status === 429) retryMs = Math.max(retryMs, error.retryMs || 300_000);
+        failures.push(`${region.label}: ${error instanceof UpstreamError ? error.message : "request unavailable"}`);
       }
     }));
-    if (!successful.length) throw new Error(`All ADSB.lol regions failed (${failures.join("; ")})`);
+    if (!successful.length) {
+      if (retryMs) throw new UpstreamError(429, retryMs);
+      throw new Error(`regional requests failed (${failures.join("; ")})`);
+    }
     this.snapshot = newest([...found.values(), ...this.entities]);
     const partial = failures.length ? `; failed regions: ${failures.join("; ")}` : "";
+    const auth = this.adsbKey ? "API key configured" : "anonymous";
     this.status = { ok: true, count: this.snapshot.length, lastUpdate: Date.now(),
-      note: `ADSB.lol regional coverage · successful: ${successful.join(", ")} · up to 250 NM per center${partial}` };
+      note: `ADSB.lol regional coverage · ${auth} · successful: ${successful.join(", ")} · up to 250 NM per center${partial}` };
+    return retryMs;
   }
 }
