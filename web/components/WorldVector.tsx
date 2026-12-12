@@ -618,7 +618,7 @@ export default function WorldVector() {
         {roadRoute && currentRoute && <div className="ge-route-result">
           <strong>{currentRoute.distanceKm.toFixed(1)} km</strong> · {roadRoute.estimated ? "Approx. " : ""}{travelDuration(currentRoute.durationSeconds)}
           <div className="ge-route-steps">{currentRoute.maneuvers.slice(0, 5).map((m, i) => <div key={i}>{i + 1}. {m.instruction}</div>)}</div>
-          <small>{roadRoute.note ?? (roadRoute.provider + " · © OpenStreetMap contributors")}
+          <small>{roadRoute.note && <>{roadRoute.note} · </>}{roadRoute.provider} · © OpenStreetMap contributors
             {roadRoute.provider === "OSRM / FOSSGIS" && <> · <a href="https://www.openstreetmap.org/fixthemap" target="_blank" rel="noreferrer">Fix the map</a></>}
           </small><button type="button" className="ge-open-route-map" onClick={() => setRouteMapOpen(true)}>OPEN FULL ROUTE MAP</button>
         </div>}
@@ -639,7 +639,7 @@ export default function WorldVector() {
           originLabel={currentRoute.origin?.label ?? roadRoute.origin.label}
           destinationLabel={currentRoute.destination?.label ?? roadRoute.destination.label}
           estimated={roadRoute.estimated}
-          routeNote={roadRoute.estimated ? roadRoute.provider + " · Travel estimate" : roadRoute.provider}
+          routeNote={roadRoute.note ?? (roadRoute.estimated ? roadRoute.provider + " · Travel estimate" : roadRoute.provider)}
           onClose={() => setRouteMapOpen(false)}
         />
       )}

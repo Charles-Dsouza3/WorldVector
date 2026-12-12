@@ -309,6 +309,46 @@ it("uses the pedestrian fallback for a walk beyond the public Valhalla limit", a
   expect(route).toMatchObject({ mode: "walking", distanceKm: 178.419, geometry: [[19.076, 72.8777], [18.5204, 73.8567]] });
 });
 
+it.each([
+  ["car", "OSRM_CAR_URL", "driving", undefined],
+  ["bicycle", "OSRM_BIKE_URL", "cycling", undefined],
+  ["motorcycle", "OSRM_CAR_URL", "driving", true],
+  ["motorcycle", "OSRM_MOTORCYCLE_URL", "motorcycle", undefined],
+] as const)("returns a long %s route through the configured OSRM profile", async (mode, variable, profile, estimated) => {
+  const base = "https://example.test/" + profile;
+  vi.stubEnv(variable, base);
+  const fetcher = vi.fn(async (url: string) => {
+    if (!url.startsWith(base + "/")) return Response.json({
+      error_code: 154, error: "Path distance exceeds the max distance limit: 150000 meters",
+    }, { status: 400 });
+    return Response.json({ routes: [{
+      distance: 1899507, duration: 130000, geometry: { coordinates: [[73, 19], [88, 22]] },
+    }] });
+  });
+  vi.stubGlobal("fetch", fetcher);
+  try {
+    const route = await calculateRoadRoute("19,73", "22,88", mode);
+    expect(fetcher.mock.calls[1][0]).toContain(base + "/route/");
+    expect(route).toMatchObject({ mode, provider: "OSRM", distanceKm: 1899.507, geometry: [[19, 73], [22, 88]] });
+    expect("estimated" in route ? route.estimated : undefined).toBe(estimated);
+    if (estimated) expect(route).toHaveProperty("note", expect.stringContaining("car profile"));
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+it("explains missing transit timetable configuration before making a route request", async () => {
+  vi.stubEnv("VALHALLA_TRANSIT_URL", "");
+  const fetcher = vi.fn();
+  vi.stubGlobal("fetch", fetcher);
+  try {
+    await expect(calculateRoadRoute("19,73", "22,88", "transit")).rejects.toThrow("no timetable provider configured");
+    expect(fetcher).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
 it("labels direct airport geometry as an estimate", async () => {
   const route = await calculateRoadRoute("BOM", "DEL", "airplane");
   expect(route).toMatchObject({ estimated: true, mode: "airplane", label: "BOM → DEL" });

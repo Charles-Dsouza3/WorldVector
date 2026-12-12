@@ -40,25 +40,43 @@ function decodePolyline6(encoded: string): [number, number][] {
 }
 
 const DEFAULT_VALHALLA = "https://valhalla1.openstreetmap.de";
-const DEFAULT_FOOT = "https://routing.openstreetmap.de/routed-foot";
-let nextFootRequest = 0;
+const OSRM_PUBLIC = "https://routing.openstreetmap.de";
+const OSRM_PROFILES = {
+  car: { path: "routed-car", env: "OSRM_CAR_URL" },
+  bicycle: { path: "routed-bike", env: "OSRM_BIKE_URL" },
+  walking: { path: "routed-foot", env: "OSRM_FOOT_URL" },
+} as const;
+type OsrmMode = keyof typeof OSRM_PROFILES | "motorcycle";
+let nextPublicOsrmRequest = 0;
+
+class ValhallaRouteError extends Error {
+  constructor(message: string, readonly distanceLimited: boolean) { super(message); }
+}
 
 export async function calculateRoadRoute(originText: PlaceInput, destinationText: PlaceInput, mode: TravelMode) {
   if (mode === "airplane") return estimateFlight(originText, destinationText);
   if (mode === "ship") return estimateShip(originText, destinationText);
-  if (mode === "transit" && !process.env.VALHALLA_TRANSIT_URL) {
-    throw new Error("Public transit requires a Valhalla endpoint with transit data. Try walking, cycling or another travel mode.");
+  const transitBase = process.env.VALHALLA_TRANSIT_URL?.trim();
+  if (mode === "transit" && !transitBase) {
+    throw new Error("Transit directions are unavailable because WorldVector has no timetable provider configured.");
   }
   const [origin, destination] = await Promise.all([resolvePlace(originText), resolvePlace(destinationText)]);
   if (distanceKm(origin, destination) < 0.005) throw new Error("Choose a different destination.");
-  const base = (mode === "transit" ? process.env.VALHALLA_TRANSIT_URL! : process.env.VALHALLA_URL || DEFAULT_VALHALLA).replace(/\/$/, "");
+  const base = (mode === "transit" ? transitBase! : process.env.VALHALLA_URL || DEFAULT_VALHALLA).replace(/\/$/, "");
   if (mode === "walking" && base === DEFAULT_VALHALLA && distanceKm(origin, destination) > 100) {
-    return walkingRoute(origin, destination);
+    return osrmRoute(origin, destination, mode);
   }
   try {
     return await valhallaRoute(origin, destination, mode, base);
   } catch (error) {
-    if (mode === "walking") return walkingRoute(origin, destination);
+    const limited = error instanceof ValhallaRouteError && error.distanceLimited;
+    if (mode === "walking" || mode === "bicycle" || mode === "car" ||
+        (mode === "motorcycle" && (limited || process.env.OSRM_MOTORCYCLE_URL?.trim()))) {
+      return osrmRoute(origin, destination, mode);
+    }
+    if (mode === "transit" && limited) {
+      throw new Error("The transit provider does not cover trips of this length. Try a shorter journey or check intercity rail or bus schedules.");
+    }
     throw error;
   }
 }
@@ -74,8 +92,11 @@ async function valhallaRoute(origin: Place, destination: Place, mode: RoadMode, 
     directions_options: { units: "kilometers", language: "en-US" },
   };
   const response = await fetch(base + "/route?json=" + encodeURIComponent(JSON.stringify(payload)), { signal: AbortSignal.timeout(20_000) });
-  const body = await response.json() as { trip?: ValhallaTrip; alternates?: { trip?: ValhallaTrip }[]; error?: string };
-  if (!response.ok || !body.trip) throw new Error(body.error || "Valhalla could not find a route (" + response.status + ").");
+  const body = await response.json() as { trip?: ValhallaTrip; alternates?: { trip?: ValhallaTrip }[]; error?: string; error_code?: number };
+  if (!response.ok || !body.trip) {
+    const limited = body.error_code === 154 || /path distance exceeds the max distance limit/i.test(body.error ?? "");
+    throw new ValhallaRouteError(body.error || "Valhalla could not find a route (" + response.status + ").", limited);
+  }
   const primary = parseTrip(body.trip);
   const alternatives = (body.alternates ?? []).slice(0, 2).flatMap(({ trip }) => {
     if (!trip) return [];
@@ -84,17 +105,26 @@ async function valhallaRoute(origin: Place, destination: Place, mode: RoadMode, 
   return { provider: "Valhalla", mode, origin, destination, ...primary, alternatives };
 }
 
-async function walkingRoute(origin: Place, destination: Place) {
-  const base = (process.env.OSRM_FOOT_URL || DEFAULT_FOOT).replace(/\/$/, "");
-  if (base === DEFAULT_FOOT) {
-    if (Date.now() < nextFootRequest) throw new Error("The walking provider is busy. Try again in a few seconds.");
-    nextFootRequest = Date.now() + 1100;
+async function osrmRoute(origin: Place, destination: Place, mode: OsrmMode) {
+  const profile = OSRM_PROFILES[mode === "motorcycle" ? "car" : mode];
+  const motorcycleBase = mode === "motorcycle" ? process.env.OSRM_MOTORCYCLE_URL?.trim() : undefined;
+  const estimate = mode === "motorcycle" && !motorcycleBase;
+  const base = (motorcycleBase || process.env[profile.env]?.trim() || OSRM_PUBLIC + "/" + profile.path).replace(/\/$/, "");
+  const publicProvider = new URL(base).origin === OSRM_PUBLIC;
+  if (publicProvider) {
+    if (Date.now() < nextPublicOsrmRequest) throw new Error("The backup routing provider is busy. Try again in a few seconds.");
+    nextPublicOsrmRequest = Date.now() + 1100;
   }
   const waypoints = [origin, destination].map(p => p.lon.toFixed(6) + "," + p.lat.toFixed(6)).join(";");
   const response = await fetch(base + "/route/v1/driving/" + waypoints + "?overview=full&geometries=geojson&steps=true", {
     headers: { "User-Agent": "WorldVector route planner/1.0" }, signal: AbortSignal.timeout(15_000),
   });
-  if (!response.ok) throw new Error("No walking route available. Select locations near accessible roads or paths and try again.");
+  if (!response.ok) {
+    if (response.status === 429 || response.status >= 500) {
+      throw new Error("The backup routing provider is unavailable. Try again shortly.");
+    }
+    throw new Error("No " + mode + " route was found. Choose endpoints on a connected road or path network.");
+  }
   const data = await response.json() as { routes?: {
     distance: number; duration: number; geometry?: { coordinates?: number[][] };
     legs?: { steps?: { distance: number; name?: string; maneuver?: { type?: string; modifier?: string } }[] }[];
@@ -103,7 +133,7 @@ async function walkingRoute(origin: Place, destination: Place) {
   const geometry = route?.geometry?.coordinates?.map(([lon, lat]): [number, number] => [lat, lon]) ?? [];
   if (!route || geometry.length < 2 || geometry.some(([lat, lon]) => !validPoint({ lat, lon })) ||
     !Number.isFinite(route.distance) || route.distance <= 0 || !Number.isFinite(route.duration) || route.duration <= 0) {
-    throw new Error("No walking route was returned. Try a different start or destination.");
+    throw new Error("No " + mode + " route was found. Choose endpoints on a connected road or path network.");
   }
   const maneuvers = (route.legs ?? []).flatMap(leg => leg.steps ?? []).map(step => {
     const kind = step.maneuver?.type;
@@ -113,8 +143,9 @@ async function walkingRoute(origin: Place, destination: Place) {
       : [kind && kind !== "new name" ? kind : "Continue", modifier].filter(Boolean).join(" ");
     return { instruction: action[0].toUpperCase() + action.slice(1) + (step.name ? " · " + step.name : ""), distanceKm: step.distance / 1000 };
   });
-  return { provider: "OSRM / FOSSGIS", mode: "walking", origin, destination, geometry,
-    distanceKm: route.distance / 1000, durationSeconds: route.duration, maneuvers, alternatives: [] };
+  return { provider: publicProvider ? "OSRM / FOSSGIS" : "OSRM", mode, origin, destination, geometry,
+    distanceKm: route.distance / 1000, durationSeconds: route.duration, maneuvers, alternatives: [],
+    ...(estimate ? { estimated: true, note: "Road route uses the car profile. Motorcycle access and travel time are unverified." } : {}) };
 }
 
 type ValhallaTrip = {
