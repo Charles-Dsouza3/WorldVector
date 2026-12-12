@@ -81,14 +81,18 @@ export class AircraftSource {
     return this.airLabsSnapshot && Date.now() < this.airLabsSnapshot.expiresAt ? this.airLabsSnapshot : undefined;
   }
 
+  private selectedAirLabs(live: Entity[]) {
+    return this.airLabsFirst || !live.length ? this.availableAirLabs() : undefined;
+  }
+
   get entities(): Entity[] {
     const live = this.liveEntities();
-    return live.length ? live : this.availableAirLabs()?.rows ?? live;
+    return this.selectedAirLabs(live)?.rows ?? live;
   }
 
   get status(): SourceStatus {
     const live = this.liveEntities();
-    const fallback = live.length ? undefined : this.availableAirLabs();
+    const fallback = this.selectedAirLabs(live);
     if (fallback) return { ok: true, count: fallback.rows.length, lastUpdate: fallback.fetchedAt,
       note: "AirLabs worldwide snapshot · cached aircraft positions" };
     return { ...this.liveStatus, count: live.length };
@@ -104,7 +108,8 @@ export class AircraftSource {
   private airLabsSnapshot?: Awaited<ReturnType<typeof fetchAirLabs>>;
   private readonly airLabsKey?: string;
   private readonly airLabsPollMs: number;
-  private readonly adsbOnly: boolean;
+  private readonly airLabsFirst: boolean;
+  private readonly skipOpenSky: boolean;
   private readonly adsbPollMs: number;
   private readonly adsbKey?: string;
   private accessToken?: { value: string; expiresAt: number };
@@ -120,34 +125,40 @@ export class AircraftSource {
     private env: NodeJS.ProcessEnv = process.env,
   ) {
     this.regions = parseRegions(regions);
-    this.adsbOnly = this.env.AIRCRAFT_PROVIDER?.trim().toLowerCase() === "adsblol";
+    const mode = this.env.AIRCRAFT_PROVIDER?.trim().toLowerCase();
+    this.airLabsFirst = mode === "airlabs";
+    this.skipOpenSky = this.airLabsFirst || mode === "adsblol";
     this.adsbKey = this.env.ADSBLOL_API_KEY?.trim() || undefined;
     this.airLabsKey = this.env.AIRLABS_API_KEY?.trim() || undefined;
     const airLabsPollSeconds = Number(this.env.AIRLABS_POLL_SECONDS);
     this.airLabsPollMs = (Number.isFinite(airLabsPollSeconds) && airLabsPollSeconds >= 3600
       ? Math.min(airLabsPollSeconds, 86_400) : 3600) * 1000;
-    if (this.airLabsKey) this.providers[AIRLABS_SOURCE] = { ok: false, count: 0, lastUpdate: null, note: "Worldwide snapshot standby" };
+    if (this.airLabsKey || this.airLabsFirst) {
+      this.providers[AIRLABS_SOURCE] = { ok: false, count: 0, lastUpdate: null,
+        note: this.airLabsKey ? "Worldwide snapshot standby" : "Add AIRLABS_API_KEY for worldwide snapshots" };
+    }
     const pollSeconds = Number(this.env.ADSBLOL_POLL_SECONDS);
     this.adsbPollMs = Number.isFinite(pollSeconds) && pollSeconds >= 30 ? Math.min(pollSeconds, 3600) * 1000 : intervalMs;
-    if (this.adsbOnly) this.providers.OpenSky.note = "Disabled by AIRCRAFT_PROVIDER=adsblol";
+    if (this.skipOpenSky) this.providers.OpenSky.note = "Disabled by AIRCRAFT_PROVIDER=" + mode;
   }
 
   start(onUpdate: () => void) {
     const tick = async () => {
-      const primaryAvailable = !this.adsbOnly && await this.pollOpenSky();
+      if (this.airLabsFirst) await this.pollAirLabsIfDue();
+      if (this.stopped) return;
+      const primaryAvailable = this.airLabsFirst
+        ? Boolean(this.availableAirLabs()) : !this.skipOpenSky && await this.pollOpenSky();
       if (this.stopped) return;
       if (!primaryAvailable && Date.now() >= this.adsbNextAt) await this.pollAdsbLol();
       if (this.stopped) return;
-      if (this.airLabsKey && !this.liveEntities().length && Date.now() >= this.airLabsNextAt) {
-        await this.pollAirLabs(this.airLabsKey);
-      }
+      if (!this.airLabsFirst && !this.liveEntities().length) await this.pollAirLabsIfDue();
       if (this.stopped) return;
       const airLabsStatus = this.providers[AIRLABS_SOURCE];
       if (airLabsStatus?.ok && !this.availableAirLabs()) {
         this.providers[AIRLABS_SOURCE] = { ...airLabsStatus, ok: false, count: 0, note: "Cached snapshot expired" };
       }
       onUpdate();
-      const delay = this.adsbOnly && !this.airLabsKey
+      const delay = this.skipOpenSky && !this.airLabsKey
         ? Math.max(this.intervalMs, this.adsbNextAt - Date.now()) : this.intervalMs;
       this.timer = setTimeout(tick, delay);
     };
@@ -176,7 +187,7 @@ export class AircraftSource {
   }
 
   private async pollAdsbLol() {
-    const primary = this.adsbOnly ? "" : `OpenSky unavailable (${this.providers.OpenSky.note}); `;
+    const primary = this.skipOpenSky ? "" : `OpenSky unavailable (${this.providers.OpenSky.note}); `;
     try {
       const retryMs = await this.fetchAdsbLol();
       if (this.stopped) return;
@@ -194,6 +205,10 @@ export class AircraftSource {
       this.liveStatus = { ...this.liveStatus, ok: false, note: `${primary}ADSB.lol ${note}; retrying in ${Math.ceil(delay / 1000)}s` };
       console.warn("[aircraft]", this.liveStatus.note);
     }
+  }
+
+  private async pollAirLabsIfDue() {
+    if (this.airLabsKey && Date.now() >= this.airLabsNextAt) await this.pollAirLabs(this.airLabsKey);
   }
 
   private async pollAirLabs(key: string) {

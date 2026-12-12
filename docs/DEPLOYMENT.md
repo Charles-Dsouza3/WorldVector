@@ -45,9 +45,9 @@ Set `ADSBLOL_API_KEY` in `server/.env` locally or in the Render API service's en
 
 Each configured center in `ADSBLOL_REGIONS` costs one request per refresh and covers up to 250 nautical miles. For continuous use, estimate daily requests as `centers × 86400 / ADSBLOL_POLL_SECONDS`. Match the interval and region count to your key's quota. Longer intervals can leave gaps as old reports expire. WorldVector observes the provider's `Retry-After` cooldown after HTTP 429. [ADSB.lol authentication and limits](https://www.adsb.lol/docs/open-data/api)
 
-### AirLabs worldwide fallback
+### AirLabs worldwide snapshots
 
-Set `AIRLABS_API_KEY` in `server/.env` locally or in Render's backend environment. AirLabs is used when the earlier providers have no usable aircraft positions. The backend makes one unfiltered request and shares the result across viewers. It keeps the key server-side.
+Set `AIRLABS_API_KEY` in `server/.env` locally or in Render's backend environment. Set `AIRCRAFT_PROVIDER=airlabs` to use worldwide AirLabs snapshots first, with ADSB.lol as a regional fallback if no usable AirLabs snapshot is cached. This mode skips OpenSky. In the other modes, AirLabs is used when earlier providers have no usable aircraft positions. The backend makes one unfiltered request and shares the result across viewers. It keeps the key server-side.
 
 `AIRLABS_POLL_SECONDS` defaults to 3600 and accepts values from 3600 to 86400. One continuously running instance at the default makes up to 744 scheduled calls in a 31-day month. Count cold starts, concurrent instances, and any other use of the same key separately. The backend honors HTTP Retry-After and retains a successful snapshot for up to two polling intervals. The globe labels these positions as a snapshot and leaves them out of recorded trails. [AirLabs flight API](https://airlabs.co/docs/flights)
 

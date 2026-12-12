@@ -211,6 +211,51 @@ it("falls back to a shared AirLabs worldwide snapshot and respects its hourly po
   }
 });
 
+it("uses worldwide AirLabs snapshots first and skips OpenSky and regional polling", async () => {
+  const request = vi.fn(async (_url: string) =>
+    Response.json({ response: [{ hex: "ab1234", lat: -34, lng: 151 }] }));
+  vi.stubGlobal("fetch", request);
+  const source = new AircraftSource(30_000, "10,20,100", {
+    AIRCRAFT_PROVIDER: "airlabs", AIRLABS_API_KEY: "fixture",
+    OPENSKY_CLIENT_ID: "test", OPENSKY_CLIENT_SECRET: "fixture",
+  });
+  await new Promise<void>(resolve => source.start(resolve));
+  source.stop();
+
+  expect(request.mock.calls.map(([url]) => new URL(url).hostname)).toEqual(["airlabs.co"]);
+  expect(source.status).toMatchObject({ ok: true, count: 1, note: expect.stringContaining("AirLabs worldwide snapshot") });
+  expect(source.entities[0].meta?.source).toBe("AirLabs");
+  expect(source.providers.OpenSky.note).toBe("Disabled by AIRCRAFT_PROVIDER=airlabs");
+});
+
+it("serves regional ADSB.lol after AirLabs fails and switches back on its next successful poll", async () => {
+  vi.useFakeTimers();
+  let airLabsCalls = 0;
+  const request = vi.fn(async (url: string) => {
+    if (new URL(url).hostname !== "airlabs.co") {
+      return Response.json({ ac: [{ hex: "ba4321", lat: 10, lon: 20, seen_pos: 1 }] });
+    }
+    if (++airLabsCalls === 1) return new Response(null, { status: 503 });
+    return Response.json({ response: [{ hex: "ab1234", lat: -34, lng: 151 }] });
+  });
+  vi.stubGlobal("fetch", request);
+  const source = new AircraftSource(30_000, "10,20,100", { AIRCRAFT_PROVIDER: "airlabs", AIRLABS_API_KEY: "fixture" });
+  try {
+    await new Promise<void>(resolve => source.start(resolve));
+    expect(source.entities[0].meta?.source).toBe("ADSB.lol");
+    await vi.advanceTimersByTimeAsync(3_599_000);
+    expect(source.entities[0].meta?.source).toBe("ADSB.lol");
+    expect(airLabsCalls).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(airLabsCalls).toBe(2);
+    expect(source.entities[0].meta?.source).toBe("AirLabs");
+    expect(source.status.note).toContain("AirLabs worldwide snapshot");
+  } finally {
+    source.stop();
+  }
+});
+
 it("keeps AirLabs on standby while ADSB.lol supplies aircraft", async () => {
   const request = vi.fn(async (url: string) => url.includes("opensky-network.org")
     ? new Response(null, { status: 503 })
