@@ -5,7 +5,35 @@ import type { Entity, SourceStatus } from "./types.js";
 
 const OPENSKY_URL = "https://opensky-network.org/api/states/all";
 const OPENSKY_TOKEN_URL = "https://auth.opensky-network.org/auth/realms/opensky-network/protocol/openid-connect/token";
-class OpenSkyAuthError extends Error {}
+class OpenSkyError extends Error {}
+type OpenSkyEndpoint = "OAuth token" | "aircraft states";
+
+async function openSkyRequest(endpoint: OpenSkyEndpoint, url: string, init: RequestInit) {
+  try {
+    return await upstream(url, init);
+  } catch (error) {
+    if (error instanceof UpstreamError) {
+      error.message = "OpenSky " + endpoint + " request returned " + error.message;
+      throw error;
+    }
+    const name = error instanceof Error ? error.name : "";
+    const code = error instanceof Error ? (error.cause as { code?: string } | undefined)?.code : undefined;
+    const diagnosticCodes = ["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT",
+      "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET", "CERT_HAS_EXPIRED", "UNABLE_TO_VERIFY_LEAF_SIGNATURE"];
+    const detail = name === "TimeoutError" || name === "AbortError" ? "timed out" :
+      "failed to connect" + (code && diagnosticCodes.includes(code) ? " (" + code + ")" : "");
+    throw new OpenSkyError("OpenSky " + endpoint + " request " + detail);
+  }
+}
+
+async function openSkyJson(response: Response, endpoint: OpenSkyEndpoint): Promise<unknown> {
+  try {
+    return await response.json();
+  } catch (error) {
+    const detail = error instanceof SyntaxError ? "returned invalid JSON" : "response body could not be read";
+    throw new OpenSkyError("OpenSky " + endpoint + " " + detail);
+  }
+}
 type Region = { lat: number; lon: number; radiusNm: number; label: string };
 
 type OpenSkyState = [
@@ -137,11 +165,12 @@ export class AircraftSource {
       return true;
     } catch (err) {
       if (this.stopped) return false;
-      const note = err instanceof UpstreamError || err instanceof OpenSkyAuthError
-        ? err.message : "OpenSky unavailable or empty";
+      const note = err instanceof UpstreamError || err instanceof OpenSkyError
+        ? err.message : "OpenSky aircraft snapshot could not be processed";
       this.primaryRetryAt = Date.now() + Math.max(60_000, err instanceof UpstreamError
         ? err.retryMs || (err.status === 429 ? 300_000 : 0) : 0);
       this.providers.OpenSky = { ...this.providers.OpenSky, ok: false, note };
+      console.warn("[aircraft]", note);
       return false;
     }
   }
@@ -194,43 +223,47 @@ export class AircraftSource {
     const clientId = this.env.OPENSKY_CLIENT_ID?.trim();
     const secret = this.env.OPENSKY_CLIENT_SECRET?.trim();
     if (Boolean(clientId) !== Boolean(secret)) {
-      throw new OpenSkyAuthError("OpenSky OAuth needs both OPENSKY_CLIENT_ID and OPENSKY_CLIENT_SECRET");
+      throw new OpenSkyError("OpenSky OAuth needs both OPENSKY_CLIENT_ID and OPENSKY_CLIENT_SECRET");
     }
     const request = async () => {
       const token = clientId && secret ? await this.openSkyToken(clientId, secret) : undefined;
-      return upstream(OPENSKY_URL, { headers: token ? { Authorization: "Bearer " + token } : {} });
+      return openSkyRequest("aircraft states", OPENSKY_URL, { headers: token ? { Authorization: "Bearer " + token } : {} });
     };
     let res: Response;
     try {
       res = await request();
     } catch (err) {
       if (!(err instanceof UpstreamError) || err.status !== 401) throw err;
-      if (!clientId || !secret) throw new OpenSkyAuthError("OpenSky rejected anonymous access (HTTP 401). Configure an OAuth API client.");
+      if (!clientId || !secret) throw new OpenSkyError("OpenSky rejected anonymous access (HTTP 401). Configure an OAuth API client.");
       this.accessToken = undefined;
       try { res = await request(); }
       catch (retry) {
         if (retry instanceof UpstreamError && retry.status === 401) {
           this.accessToken = undefined;
-          throw new OpenSkyAuthError("OpenSky states endpoint rejected the renewed bearer token (HTTP 401)");
+          throw new OpenSkyError("OpenSky states endpoint rejected the renewed bearer token (HTTP 401)");
         }
         throw retry;
       }
     }
-    const data = (await res.json()) as { time: number; states: OpenSkyState[] | null };
+    const data = await openSkyJson(res, "aircraft states") as { time: number; states: OpenSkyState[] | null } | null;
+    if (!data || !Number.isFinite(data.time) || (data.states !== null && !Array.isArray(data.states))) {
+      throw new OpenSkyError("OpenSky aircraft states returned an unexpected snapshot format");
+    }
+    const states = data.states ?? [];
     const out: Entity[] = [];
-    for (const s of data.states ?? []) {
-      if (!Array.isArray(s) || !/^[0-9a-f]{6}$/i.test(s[0])) continue;
+    for (const s of states) {
+      if (!Array.isArray(s) || typeof s[0] !== "string" || !/^[0-9a-f]{6}$/i.test(s[0])) continue;
       const lon = s[5], lat = s[6];
       if (lon == null || lat == null || s[8] || !Number.isFinite(lon) || !Number.isFinite(lat) || Math.abs(lat) > 90 || Math.abs(lon) > 180) continue;
       out.push({
-        id: `ac:${s[0].toLowerCase()}`, type: "aircraft", name: (s[1] ?? "").trim() || s[0].toUpperCase(),
+        id: `ac:${s[0].toLowerCase()}`, type: "aircraft", name: (typeof s[1] === "string" ? s[1].trim() : "") || s[0].toUpperCase(),
         lat, lon, alt: s[13] ?? s[7] ?? 0, heading: s[10] ?? 0, speed: s[9] ?? 0,
         ts: (s[3] ?? data.time) * 1000,
         meta: { country: s[2], verticalRate: s[11], squawk: s[14], icao24: s[0], source: "OpenSky" },
       });
     }
     const fresh = newest(out.filter(row => Number.isFinite(row.ts) && row.ts >= Date.now() - MAX_AGE_MS));
-    if (!fresh.length) throw new Error("OpenSky returned no usable airborne position records");
+    if (!fresh.length) throw new OpenSkyError("OpenSky aircraft states returned no recent airborne positions (" + states.length + " states received)");
     this.snapshot = fresh;
     this.liveStatus = { ok: true, count: fresh.length, lastUpdate: Date.now(), note: "OpenSky live global snapshot" };
   }
@@ -238,16 +271,16 @@ export class AircraftSource {
   private async openSkyToken(clientId: string, secret: string) {
     if (this.accessToken && this.accessToken.expiresAt > Date.now()) return this.accessToken.value;
     try {
-      const response = await upstream(OPENSKY_TOKEN_URL, {
+      const response = await openSkyRequest("OAuth token", OPENSKY_TOKEN_URL, {
         method: "POST", body: new URLSearchParams({ grant_type: "client_credentials", client_id: clientId, client_secret: secret }),
       });
-      const token = await response.json() as { access_token?: string; expires_in?: number };
-      if (!token.access_token) throw new OpenSkyAuthError("OpenSky OAuth returned no access token");
+      const token = await openSkyJson(response, "OAuth token") as { access_token?: string; expires_in?: number } | null;
+      if (typeof token?.access_token !== "string" || !token.access_token) throw new OpenSkyError("OpenSky OAuth returned no access token");
       this.accessToken = { value: token.access_token, expiresAt: Date.now() + Math.max(5, (token.expires_in ?? 60) - 30) * 1000 };
       return token.access_token;
     } catch (err) {
       if (err instanceof UpstreamError && [400, 401, 403].includes(err.status)) {
-        throw new OpenSkyAuthError(`OpenSky OAuth rejected the API client (HTTP ${err.status}). Check or replace its client ID and secret.`);
+        throw new OpenSkyError(`OpenSky OAuth rejected the API client (HTTP ${err.status}). Check or replace its client ID and secret.`);
       }
       throw err;
     }

@@ -115,6 +115,31 @@ it("distinguishes rejected OpenSky OAuth credentials from a regional coverage ga
   expect(request).toHaveBeenCalledTimes(2);
 });
 
+it.each([
+  ["token timeout", "OpenSky OAuth token request timed out"],
+  ["states connection failure", "OpenSky aircraft states request failed to connect (ECONNRESET)"],
+  ["empty snapshot", "OpenSky aircraft states returned no recent airborne positions (0 states received)"],
+])("reports safe diagnostics for an OpenSky %s", async (scenario, note) => {
+  const fetch = vi.fn(async (url: string) => {
+    if (url.includes("auth.opensky-network.org")) {
+      if (scenario === "token timeout") throw new DOMException("private request detail", "TimeoutError");
+      return Response.json({ access_token: "test-token" });
+    }
+    if (url.includes("opensky-network.org")) {
+      if (scenario === "states connection failure") {
+        throw new TypeError("private request detail", { cause: { code: "ECONNRESET" } });
+      }
+      return Response.json({ time: Math.floor(Date.now() / 1000), states: [] });
+    }
+    return Response.json({ ac: [] });
+  });
+  vi.stubGlobal("fetch", fetch);
+  const source = new AircraftSource(30_000, "10,20,100", { OPENSKY_CLIENT_ID: "fixture", OPENSKY_CLIENT_SECRET: "fixture" });
+  await new Promise<void>(resolve => source.start(resolve));
+  source.stop();
+  expect(source.providers.OpenSky).toMatchObject({ ok: false, note });
+});
+
 it("sends the ADSB.lol key only to its regional endpoint and honors long cooldowns", async () => {
   vi.useFakeTimers();
   let source: AircraftSource | undefined;
