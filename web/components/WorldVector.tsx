@@ -371,7 +371,7 @@ export default function WorldVector() {
         .replace(/^the\s+/i, "")
         .replace(/[?.!]+$/, "")
         .trim();
-      if (bare && bare.split(/\s+/).length <= 3) {
+      if (demo && bare && bare.split(/\s+/).length <= 3) {
         const hit = scene.search(bare);
         if (hit) {
           setLayer(hit.layer, true);
@@ -391,7 +391,17 @@ export default function WorldVector() {
         const res = await fetch(`${SERVER_URL}/api/command`, {
           method: "POST",
           headers: { "Content-Type": "application/json", ...(token ? { Authorization: "Bearer " + token } : {}) },
-          body: JSON.stringify({ text }),
+          body: JSON.stringify({
+            text,
+            selectedId: selected?.id,
+            viewportVessels: openWatersRows.current.filter(row => {
+              if (Number(row.meta?.expiresAt) <= Date.now()) return false;
+              const name = row.name.trim().toLowerCase();
+              const query = text.toLowerCase();
+              return row.id === selected?.id || query.includes(row.id.slice(3)) ||
+                name.length >= 3 && query.includes(name);
+            }).slice(0, 5).map(({ id, name, lat, lon, speed, heading, ts }) => ({ id, name, lat, lon, speed, heading, ts })),
+          }),
         });
         if (!res.ok) throw new Error(res.status === 429 ? "Slow down a little." : "The command service failed.");
         const data = (await res.json()) as CommandResult;
@@ -404,7 +414,7 @@ export default function WorldVector() {
         setBusy(false);
       }
     },
-    [applyActions, demo, setLayer, token],
+    [applyActions, demo, selected?.id, setLayer, token],
   );
 
   const calculateRoute = async (event: FormEvent) => {

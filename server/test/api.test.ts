@@ -37,6 +37,21 @@ it("returns health, validates geographic and historical filters, and distinguish
   expect((await api("/api/alerts/id/ack", { method: "POST" })).status).toBe(401);
 });
 
+it("answers questions about the selected vessel using validated viewport context", async () => {
+  const report = { id: "sh:123456789", name: "Ocean Pioneer", lat: 18, lon: 72, speed: 4, heading: 42, ts: Date.now() };
+  const command = async (viewportVessels: unknown[]) => {
+    const response = await api("/api/command", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer test-token" },
+      body: JSON.stringify({ text: "Tell me about this vessel", selectedId: report.id, viewportVessels }),
+    });
+    expect(response.status).toBe(200);
+    return response.json();
+  };
+  expect((await command([report])).reply).toMatch(/Ocean Pioneer.*Open Waters AIS.*browser viewport report/);
+  expect((await command([{ ...report, lat: 91 }])).reply).toContain("No available tracking report matched");
+});
+
 it("does not expose a WebSocket snapshot without its access token", async () => {
   const ws = new WebSocket("ws://127.0.0.1:" + port + "/stream");
   await once(ws, "open");

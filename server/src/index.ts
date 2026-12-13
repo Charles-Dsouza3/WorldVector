@@ -8,6 +8,7 @@ import { AircraftSource } from "./aircraft.js";
 import { KPLER_SOURCE, ShipSource } from "./ships.js";
 import { AVAILABLE_GROUPS, getTles, satelliteIndex } from "./satellites.js";
 import { handleCommand } from "./agent.js";
+import type { Entity } from "./types.js";
 import { calculateRoadRoute, isTravelMode } from "./routing.js";
 import { readPlaceInput, searchPlaces } from "./places.js";
 import { EVENT_LAYERS, cachedEarthquakeFeed, weatherAt } from "./environment.js";
@@ -218,6 +219,25 @@ app.post("/api/route", async (req, res) => {
     res.status(502).json({ error: (err as Error).message || "Routing provider unavailable." });
   }
 });
+// Open Waters tiles are loaded in the browser. Use only the matching viewport
+// reports supplied with this question, separately from trusted server feeds.
+function commandVessels(value: unknown): Entity[] {
+  if (!Array.isArray(value)) return [];
+  const now = Date.now();
+  return value.slice(0, 5).flatMap((row): Entity[] => {
+    if (!row || typeof row.id !== "string" || !/^sh:\d{9}$/.test(row.id) ||
+        typeof row.name !== "string" || !row.name.trim() || !validPoint(row) ||
+        !Number.isFinite(row.ts) || row.ts < now - 90 * 60_000 || row.ts > now + 30_000 ||
+        !Number.isFinite(row.speed) || row.speed < 0 || row.speed > 60 ||
+        !Number.isFinite(row.heading) || row.heading < 0 || row.heading >= 360) return [];
+    return [{
+      id: row.id, name: row.name.trim().slice(0, 120), type: "ship",
+      lat: row.lat, lon: row.lon, speed: row.speed, heading: row.heading, alt: 0, ts: row.ts,
+      meta: { source: "Open Waters AIS", mmsi: row.id.slice(3) },
+    }];
+  });
+}
+
 app.post("/api/command", async (req, res) => {
   if (!allowed(req.get("authorization")?.replace(/^Bearer /i, ""))) {
     res.status(401).json({ error: "Access token required" }); return;
@@ -226,6 +246,9 @@ app.post("/api/command", async (req, res) => {
   try {
     res.json(await handleCommand(text, {
       entities: () => intel.entities(), satellites: satelliteIndex, intel, sources: providerStatus,
+      selectedId: typeof req.body?.selectedId === "string" && /^(ac|sh|sat):[a-z0-9:-]{1,70}$/i.test(req.body.selectedId)
+        ? req.body.selectedId : undefined,
+      viewportVessels: commandVessels(req.body?.viewportVessels),
       groqKey: process.env.GROQ_API_KEY || undefined,
       groqModel: process.env.GROQ_MODEL ?? "openai/gpt-oss-120b",
       responseMode: req.body?.responseMode === "tool_evidence" ? "tool_evidence" : undefined,

@@ -504,6 +504,50 @@ it("resolves common satellite names to their catalog numbers", () => {
   expect(satelliteQuery("sat:25544")).toBe("25544");
 });
 
+it("answers place-to-place distance via the shared route planner place search", async () => {
+  const coordinates: Record<string, [number, number]> = {
+    mumbai: [72.8777, 19.076], pune: [73.8567, 18.5204],
+    "navi mumbai": [73.0158, 19.033], kolkata: [88.3639, 22.5726],
+  };
+  const fetcher = vi.fn(async (value: string) => {
+    const query = new URL(value).searchParams.get("q") ?? "";
+    const point = coordinates[query.toLowerCase()];
+    return Response.json({ features: point ? [{ geometry: { coordinates: point }, properties: { name: query, country: "India" } }] : [] });
+  });
+  vi.stubGlobal("fetch", fetcher);
+  const deps = { entities: () => [], satellites: () => [], groqModel: "fixture" };
+  const short = await handleCommand("What is the distance between Mumbai and Pune?", deps);
+  const long = await handleCommand("How far is Navi Mumbai from Kolkata?", deps);
+  expect(short.reply).toMatch(/12[0-9]\.\d km straight-line distance/);
+  expect(long.reply).toMatch(/16[0-9][0-9]\.\d km straight-line distance/);
+  expect(short.tools).toEqual(["distance_between"]);
+  expect(long.tools).toEqual(["distance_between"]);
+});
+
+it("combines selected aircraft details and browser vessel lookups with source attribution", async () => {
+  const now = Date.now();
+  const aircraft: Entity = { id: "ac:abc123", type: "aircraft", name: "AIC101", lat: 20, lon: 71, alt: 9000,
+    speed: 200, heading: 40, ts: now, meta: { source: "AirLabs", snapshotFetchedAt: now, flightIata: "AI101" } };
+  const ship: Entity = { id: "sh:123456789", type: "ship", name: "Ocean Pioneer", lat: 18, lon: 72, alt: 0,
+    speed: 4, heading: 20, ts: now, meta: { source: "Open Waters AIS", mmsi: "123456789" } };
+  const deps = { entities: () => [aircraft], satellites: () => [], groqModel: "fixture",
+    selectedId: aircraft.id, viewportVessels: [ship] };
+
+  const selected = await handleCommand("Tell me about this aircraft", deps);
+  const vessel = await handleCommand("Details for vessel MMSI 123456789", deps);
+  expect(selected.reply).toMatch(/AIC101.*AirLabs.*cached snapshot/);
+  expect(selected.reply).toContain("AI101");
+  expect(vessel.reply).toMatch(/Ocean Pioneer.*Open Waters AIS.*browser viewport report/);
+  expect(vessel.reply).toContain("MMSI: 123456789");
+  expect((await handleCommand("How many ships are tracked?", deps)).reply).toContain("0 vessels");
+});
+
+it("explains environment layers and counts the available satellite catalog", async () => {
+  const deps = { entities: () => [], satellites: () => [{ id: "sat:25544", name: "ISS" }], groqModel: "fixture" };
+  expect((await handleCommand("Explain environmental layers", deps)).reply).toContain("NASA FIRMS");
+  expect((await handleCommand("How many satellites are tracked?", deps)).reply).toContain("1 object");
+});
+
 it("selects Hubble by its catalog ID when the command also requests orbital elements", async () => {
   const calls = [
     { id: "select", function: { name: "find_entity", arguments: '{"query":"HUBBLE"}' } },

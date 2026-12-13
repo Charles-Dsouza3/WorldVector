@@ -2,7 +2,9 @@ import { distanceKm, validPoint, type Bounds } from "./geo.js";
 import { EVENT_LAYERS, weatherAt } from "./environment.js";
 import type { Intelligence, StreamLayer } from "./intelligence.js";
 import { inRegion, resolveRegion } from "./regions.js";
-import { satelliteQuery, searchOrbits } from "./orbits.js";
+import { predictOrbit, satelliteQuery, searchOrbits } from "./orbits.js";
+import { resolvePlace } from "./places.js";
+import { calculateRoadRoute, isTravelMode } from "./routing.js";
 import type { SourceStatus } from "./types.js";
 import type { Entity } from "./types.js";
 import { KPLER_SOURCE } from "./ships.js";
@@ -27,6 +29,8 @@ export interface AgentResult {
 export interface AgentDeps {
   entities: () => Entity[];
   satellites: () => { id: string; name: string }[];
+  selectedId?: string;
+  viewportVessels?: Entity[];
   groqKey?: string;
   intel?: Intelligence;
   sources?: () => Record<string, SourceStatus>;
@@ -95,6 +99,26 @@ function explicitLayerChanges(text: string): Extract<Action, { type: "set_layer"
   return changes;
 }
 
+const ENVIRONMENT_GUIDE = {
+  weather: "Open-Meteo model conditions and hourly forecasts for a place.",
+  earthquakes: "USGS earthquake reports and GDACS alerts where available, with time, magnitude and location.",
+  wildfires: "NASA FIRMS thermal detections plus reported wildfire events from EONET and GDACS. A thermal detection alone does not confirm a wildfire.",
+  storms: "Reported storm events from NASA EONET and GDACS.",
+  disasters: "Reported events such as floods and volcanic activity from NASA EONET and GDACS.",
+} as const;
+
+function trackedMatches(query: string, deps: AgentDeps) {
+  const published = deps.entities();
+  const ids = new Set(published.map(row => row.id));
+  const rows = [...published, ...(deps.viewportVessels ?? []).filter(row => !ids.has(row.id))];
+  const q = query.toLowerCase().replace(/^(?:mmsi|icao24)[ :]+(?=[a-f0-9]+$)/, "").replace(/\s+/g, "");
+  if (!q) return [];
+  const exact = rows.filter(row => [row.id, row.name, row.meta?.registration, row.meta?.icao24,
+    row.meta?.mmsi, row.meta?.flightIata, row.meta?.flightIcao].some(value =>
+    typeof value === "string" && value.toLowerCase().replace(/\s+/g, "") === q));
+  return exact.length ? exact.slice(0, 5) : rows.filter(row => q.length >= 3 && row.name.toLowerCase().replace(/\s+/g, "").includes(q)).slice(0, 5);
+}
+
 function bearingDeg(a: { lat: number; lon: number }, b: { lat: number; lon: number }): number {
   const rad = Math.PI / 180, p1 = a.lat * rad, p2 = b.lat * rad, dl = (b.lon - a.lon) * rad;
   return (Math.atan2(Math.sin(dl) * Math.cos(p2), Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dl)) / rad + 360) % 360;
@@ -154,21 +178,106 @@ async function runTool(
       out.notes.push(`${visible ? "Showing" : "Hiding"} ${layer}.`);
       return "ok";
     }
+    case "entity_details": {
+      const query = String(args.query ?? deps.selectedId ?? "").trim();
+      if (!query) return withEvidence(out, name, "Select an aircraft, vessel or satellite, or tell me its name or ID.", { error: "No entity supplied" });
+      const satellite = deps.satellites().find(row => row.id === "sat:" + satelliteQuery(query) ||
+        row.name.toLowerCase() === query.toLowerCase());
+      if (satellite || /^(?:sat:|iss$|hubble$|tiangong$)/i.test(query)) return runTool("get_satellites", { query }, deps, out);
+      const matches = trackedMatches(query, deps);
+      if (!matches.length) return withEvidence(out, name, 'No available tracking report matched "' + query + '". For vessels, zoom into the area or select a marker so WorldVector can use the loaded Open Waters reports.', { query, matches: [] });
+      if (matches.length > 1) return withEvidence(out, name, "Which one? " +
+        matches.map(row => row.name + " (" + row.id + ")").join(", ") + ".", { matches: matches.map(({ id, name }) => ({ id, name })) });
+      const row = matches[0];
+      const source = String(row.meta?.source ?? "Unknown source");
+      const fromViewport = source === "Open Waters AIS";
+      const fields = {
+        id: row.id, name: row.name, type: row.type, source, lat: row.lat, lon: row.lon,
+        altitudeMeters: row.type === "aircraft" ? row.alt : undefined,
+        speedKmh: row.speed * 3.6, speedKnots: row.speed / 0.514444, headingDegrees: row.heading,
+        timestampUtc: new Date(row.ts).toISOString(),
+        timestampLabel: row.meta?.timestampBasis === "snapshot fetch" ? "Snapshot fetched" : "Position reported",
+        cached: typeof row.meta?.snapshotFetchedAt === "number", browserViewport: fromViewport,
+        details: Object.fromEntries(Object.entries(row.meta ?? {}).filter(([key, value]) => value !== null &&
+          ["icao24", "mmsi", "registration", "aircraftType", "squawk", "country", "verticalRate",
+            "aisSource", "flightIata", "flightIcao", "departure", "arrival", "category"].includes(key))),
+      };
+      const labels: Record<string, string> = { aircraftType: "Aircraft type", aisSource: "AIS reception", flightIata: "IATA flight",
+        flightIcao: "ICAO flight", icao24: "ICAO24", mmsi: "MMSI", verticalRate: "Vertical rate (m/s)",
+        departure: "Reported origin", arrival: "Reported destination", country: "Registration country",
+        registration: "Registration", category: "Category", squawk: "Squawk" };
+      const detail = Object.entries(fields.details).map(([key, value]) => (labels[key] ?? key) + ": " + value).join(" · ");
+      const reply = row.name + " (" + row.id + ") · " + source + (fromViewport ? " · browser viewport report" : fields.cached ? " · cached snapshot" : "") +
+        "\nPosition: " + row.lat.toFixed(3) + ", " + row.lon.toFixed(3) + " · " + fields.timestampLabel + " " + fields.timestampUtc +
+        "\n" + (row.type === "aircraft" && row.alt > 0 ? "Altitude: " + Math.round(row.alt / 0.3048).toLocaleString("en-US") + " ft · " : "") +
+        "Speed: " + fields.speedKmh.toFixed(1) + " km/h (" + fields.speedKnots.toFixed(1) + " kt) · heading " + row.heading.toFixed(0) + "°" +
+        (detail ? "\n" + detail : "");
+      return withEvidence(out, name, reply, fields);
+    }
+    case "globe_layers": {
+      const layer = args.layer as keyof typeof ENVIRONMENT_GUIDE | undefined;
+      const descriptions = layer ? { [layer]: ENVIRONMENT_GUIDE[layer] } : ENVIRONMENT_GUIDE;
+      const count = deps.satellites().length;
+      const providers = providerSnapshot(deps.sources?.());
+      if (args.catalog === true && typeof args.place === "string") {
+        const region = await resolveRegion(args.place);
+        if (!region?.polygons.length) return withEvidence(out, name, "I couldn’t resolve a mapped boundary for that place.",
+          { error: "Region unavailable" });
+        const propagated = searchOrbits("", count);
+        const positions = propagated.flatMap(satellite => satellite.position ? [satellite.position] : []);
+        const matches = positions.filter(point => inRegion(region, point, "boundary")).length;
+        return withEvidence(out, name, matches + " satellites from the available catalog are currently predicted over " +
+          region.label + " by their propagated ground positions.", { count: matches, region: region.label, catalogCount: count,
+          propagatedCount: positions.length, method: "Propagated satellite ground positions within mapped boundary" });
+      }
+      if (args.summary === true) {
+        const aircraft = deps.entities().filter(row => row.type === "aircraft").length;
+        const ships = deps.entities().filter(row => row.type === "ship").length;
+        const reply = "WorldVector’s current server snapshot has " + aircraft.toLocaleString("en-US") + " aircraft and " +
+          ships.toLocaleString("en-US") + " vessels. The satellite catalog has " + count + " objects. Browser-only Open Waters vessel tiles are outside these totals.";
+        return withEvidence(out, name, reply, { aircraft, ships, satelliteCatalogCount: count, providers });
+      }
+      const reply = args.catalog === true ? count + (count === 1 ? " object" : " objects") + " in WorldVector’s current satellite catalog." :
+        Object.entries(descriptions).map(([label, detail]) => label[0].toUpperCase() + label.slice(1) + " — " + detail).join("\n");
+      return withEvidence(out, name, reply, { descriptions, satelliteCatalogCount: count, providers });
+    }
+    case "satellite_passes": {
+      const observer = await geocode(String(args.place ?? ""));
+      if (!observer) return withEvidence(out, name, "I couldn’t resolve the location for the pass prediction.", { error: "Unknown place" });
+      const query = String(args.query ?? "");
+      const satellite = searchOrbits(query, 1)[0];
+      const prediction = satellite && predictOrbit(satellite.id, observer);
+      if (!prediction) return withEvidence(out, name, "I couldn’t find that satellite in the current catalog.", { error: "Satellite unavailable" });
+      if (prediction.ageHours > 168) return withEvidence(out, name, "The orbital elements are too old to predict a pass reliably.", { error: "Orbital elements are stale" });
+      const passes = prediction.passes.slice(0, 5).map(p => ({
+        startUtc: new Date(p.start).toISOString(), endUtc: new Date(p.end).toISOString(),
+        peakElevation: p.peakElevation,
+      }));
+      const label = satellite.name + " · predicted passes near " + observer.name +
+        " over the next 24 hours, above " + prediction.minimumElevation + "° elevation.";
+      return withEvidence(out, name, label + (passes.length ? "\n" + passes.map(p =>
+        "- " + p.startUtc + " to " + p.endUtc + " · peak " + p.peakElevation.toFixed(0) + "°").join("\n") :
+        " No passes above that elevation were predicted."), { observer, satellite: satellite.id, passes, label });
+    }
     case "find_entity": {
       const query = String(args.query ?? "");
       // satellites first so "ISS" resolves to the station rather than a stray callsign
       const lookup = satelliteQuery(query);
       const satellite = lookup === query.trim().toLowerCase() ? undefined : deps.satellites().find(row => row.id === "sat:" + lookup);
-      const matches = satellite ? [satellite] : findEntity([...deps.satellites(), ...deps.entities()], query);
+      const matches = satellite ? [satellite] : findEntity([...deps.satellites(), ...deps.entities(), ...(deps.viewportVessels ?? [])], query);
       if (!matches.length) {
         out.notes.push(`Nothing live matches "${query}" right now.`);
         return JSON.stringify({ query, matches: [], scope: "No matches in the currently available tracked reports or cached satellite catalog.",
           snapshotUtc: new Date().toISOString() });
       }
-      const e = matches[0];
+      const e: Findable = matches[0];
       out.actions.push({ type: "select", id: e.id, label: e.name });
-      out.notes.push(`Selected ${e.name}.`);
-      return JSON.stringify({ match: e, scope: "Current snapshot or satellite catalog", snapshotUtc: new Date().toISOString() });
+      const location = typeof e.lat === "number" && typeof e.lon === "number" ? e :
+        e.id.startsWith("sat:") ? searchOrbits(e.id, 1)[0]?.position : undefined;
+      out.notes.push(`Selected ${e.name}.` + (location && typeof location.lat === "number" && typeof location.lon === "number" ?
+        " Position: " + location.lat.toFixed(3) + ", " + location.lon.toFixed(3) +
+        (e.id.startsWith("sat:") ? " (propagated)." : " (last available report).") : ""));
+      return JSON.stringify({ match: e, location, scope: "Available report or propagated satellite position", snapshotUtc: new Date().toISOString() });
     }
     case "count_in_region": {
       const place = String(args.place ?? "");
@@ -287,14 +396,14 @@ async function runTool(
         interpretation: "Reported heading or course alignment, not a known destination." });
     }
     case "search_intelligence": {
-      if (!deps.intel) return JSON.stringify({ error: "Intelligence index unavailable" });
+      if (!deps.intel) return withEvidence(out, name, "The environmental records are currently unavailable.", { error: "Intelligence index unavailable" });
       const place = args.place as string | undefined;
       const radius = (args.radius_km as number | undefined) ?? 150;
       const layer = args.layer as StreamLayer | "all" | undefined;
       const source = typeof args.source === "string" ? args.source : undefined;
       let bounds: Bounds | undefined;
       const center = place ? await geocode(place) : null;
-      if (place && !center) return JSON.stringify({ error: "Place could not be resolved" });
+      if (place && !center) return withEvidence(out, name, "I couldn’t find that location. Try adding the state or country.", { error: "Place could not be resolved" });
       if (center) {
         const dLat = radius / 110;
         const south = Math.max(-90, center.lat - dLat), north = Math.min(90, center.lat + dLat);
@@ -374,15 +483,16 @@ async function runTool(
     case "get_satellites": {
       const results = searchOrbits(args.query as string, 10).map(({ epoch, position, ...satellite }) => ({
         ...satellite, elementEpochUtc: new Date(epoch).toISOString(),
-        position: position && { lat: position.lat, lon: position.lon, heightKm: position.heightKm,
+        position: position && { lat: position.lat, lon: position.lon, heightKm: position.heightKm, speedKmh: position.speedKmh,
           calculatedForUtc: new Date(position.ts).toISOString() },
       }));
       const header = "Orbital elements · SGP4 propagation by WorldVector";
       const reply = results.length ? header + "\n" + results.slice(0, 5).map(row =>
         "- " + row.name + " (" + row.id + ") · " + row.source + " · period " + row.periodMinutes.toFixed(1) + " min · element epoch " +
-        row.elementEpochUtc + " (" + row.ageHours.toFixed(1) + " h old)" + (row.position ?
+        row.elementEpochUtc + " (" + row.ageHours.toFixed(1) + " h old) · inclination " + row.inclinationDegrees.toFixed(1) + "°" + (row.position ?
           " · calculated for " + row.position.calculatedForUtc + " at " + row.position.lat.toFixed(3) + ", " +
-          row.position.lon.toFixed(3) + " and " + row.position.heightKm.toFixed(1) + " km altitude" : " · propagated position unavailable")).join("\n")
+          row.position.lon.toFixed(3) + " and " + row.position.heightKm.toFixed(1) + " km altitude" +
+          (row.position.speedKmh !== undefined ? " · " + Math.round(row.position.speedKmh).toLocaleString("en-US") + " km/h" : "") : " · propagated position unavailable")).join("\n")
         : "No matching object in the available satellite catalog for " + args.query + ".";
       return withEvidence(out, name, reply, { sources: [...new Set(results.map(row => row.source))], positionMethod: "SGP4 propagation by WorldVector",
         catalogAvailable: deps.satellites().length > 0, results });
@@ -401,13 +511,27 @@ async function runTool(
       return withEvidence(out, name, reply, { ...trail, points, fromUtc, toUtc });
     }
     case "distance_between": {
-      const from = await geocode(args.from as string);
-      const to = await geocode(args.to as string);
-      if (!from || !to) return JSON.stringify({ error: "At least one place could not be resolved" });
+      const [from, to] = await Promise.all([resolvePlace(String(args.from)), resolvePlace(String(args.to))])
+        .catch(() => []);
+      if (!from || !to) return withEvidence(out, name, "I couldn’t resolve both places. Try adding the city, state or country.",
+        { error: "At least one place could not be resolved" });
+      const label = from.label + " to " + to.label;
+      const mode = args.mode;
+      if (isTravelMode(mode)) {
+        try {
+          const route = await calculateRoadRoute(from, to, mode);
+          const note = "note" in route && typeof route.note === "string" ? route.note : undefined;
+          return withEvidence(out, name, label + ": " + route.distanceKm.toFixed(1) + " km by " + mode +
+            " (" + route.provider + ")." + (note ? " " + note : ""),
+            { from, to, mode, distanceKm: route.distanceKm, durationSeconds: route.durationSeconds, provider: route.provider, note });
+        } catch {
+          return withEvidence(out, name, "WorldVector couldn’t find a " + mode + " route between " + from.label + " and " + to.label + ".",
+            { from, to, mode, error: "Route unavailable" });
+        }
+      }
       const km = distanceKm(from, to);
-      return withEvidence(out, name, from.name + " to " + to.name + ": " + km.toFixed(1) +
-        " km by great-circle distance using Open-Meteo geocoded locations.",
-        { from, to, distanceKm: km, method: "Great-circle distance", geocoder: "Open-Meteo Geocoding" });
+      return withEvidence(out, name, label + ": " + km.toFixed(1) + " km straight-line distance.",
+        { from, to, distanceKm: km, method: "Great-circle distance", geocoder: "WorldVector place search" });
     }
     case "get_alerts": {
       if (!deps.intel) return JSON.stringify({ error: "Alert history unavailable" });
@@ -578,7 +702,12 @@ const TOOLS = [
     { query: string }, ["query"]),
   tool("track_history", "Retrieve an aircraft or vessel trail using the exact ac: or sh: ID.",
     { id: string, hours: number(0.1, 168) }, ["id"]),
-  tool("distance_between", "Calculate great-circle distance between two named places.", { from: string, to: string }, ["from", "to"]),
+  tool("entity_details", "Describe a tracked aircraft or vessel by callsign, name, registration, ICAO24, MMSI or ID. Omit query for the currently selected object.", { query: string }),
+  tool("globe_layers", "Explain WorldVector environmental layers and their providers. Set catalog=true to count the satellite catalog (pass place for a regional count) or summary=true for server snapshot totals across aircraft, ships and satellites.",
+    { layer: { type: "string", enum: EVENT_LAYERS }, catalog: { type: "boolean" }, summary: { type: "boolean" }, place: string }),
+  tool("satellite_passes", "Predict passes of a named satellite over a place in the next 24 hours.", { query: string, place: string }, ["query", "place"]),
+  tool("distance_between", "Calculate straight-line distance between two places. Add a travel mode only when the user asks for a route or travel distance.",
+    { from: string, to: string, mode: { type: "string", enum: ["car", "motorcycle", "scooter", "bicycle", "walking", "transit", "airplane", "ship"] } }, ["from", "to"]),
   tool("get_alerts", "Get active alert indications by default. Set historical=true to include recently expired alerts. Omit category or use all for a general summary.",
     { historical: { type: "boolean" }, category: { type: "string", enum: ["all", "aircraft_emergency", "earthquakes_and_disasters"] } }),
   tool("provider_health", "Check provider freshness, coverage or failure. Select a category when asked about a specific provider group.",
@@ -616,7 +745,11 @@ Use tools for every factual claim about current tracked objects. Never estimate 
 - altitude/speed conditions -> filter_entities.
 - nearest tracked object to a place -> nearest_entity.
 - objects heading toward a place -> heading_toward. For unspecified "fast-moving aircraft", pass min_speed_knots=250 and make that threshold clear.
-- "where is X" / "track X" -> find_entity.
+- Aircraft or vessel details, including questions about the selected object -> entity_details. Use available source fields only. Browser-supplied Open Waters reports are limited to loaded map tiles and cannot establish worldwide counts.
+- Satellite location, altitude, orbital period or element age -> get_satellites. Pass predictions over a place -> satellite_passes. How many satellites are tracked -> globe_layers with catalog=true.
+- Questions about what an environmental layer shows -> globe_layers. Questions about actual earthquakes, wildfires, storms or disasters -> search_intelligence, including a place or time range when supplied. Weather and forecasts -> get_weather.
+- Place-to-place distance -> distance_between. Add mode only for explicitly requested travel modes. State whether the answer is straight-line or routed.
+- "where is X" / "track X" as a standalone map action -> find_entity.
 - When asked to focus on a named satellite or tracked object, call find_entity to select it. For a named geographic place, use fly_to. When the user also asks for orbit information, call get_satellites as well.
 - "show flights over X" -> fly_to X and set_layer aircraft visible.
 - Tool results are authoritative only for the returned current snapshot; mention its scope and timestamp when relevant.
@@ -666,7 +799,7 @@ async function runLlm(text: string, deps: AgentDeps): Promise<AgentResult> {
   function evidenceResult(modelIssue?: ModelIssue): AgentResult | undefined {
     const evidence = out.evidence;
     if (!evidence || !used.every(tool => tool === evidence.tool || tool === "set_layer")) return;
-    if (deps.responseMode !== "tool_evidence" && evidence.tool !== "filter_entities" && evidence.tool !== "heading_toward") return;
+    if (deps.responseMode !== "tool_evidence" && !["filter_entities", "heading_toward", "distance_between", "entity_details", "satellite_passes"].includes(evidence.tool)) return;
     return { reply: evidence.reply, actions: out.actions, engine: "llm", tools: used, answerMode: "tool_evidence", modelIssue, evaluation: evaluationInfo() };
   }
   // Real tool loop: the model receives tool results and may decide to call another tool.
@@ -788,14 +921,49 @@ async function runLlm(text: string, deps: AgentDeps): Promise<AgentResult> {
 
 async function runRules(text: string, deps: AgentDeps): Promise<AgentResult> {
   const t = text.trim().toLowerCase().replace(/[.?!]+$/g, "");
-  const out = { actions: [] as Action[], notes: [] as string[] };
+  const out: ToolOutput = { actions: [], notes: [] };
 
   const layerWord = Object.keys(LAYER_ALIASES).find((w) => new RegExp(`\\b${w}\\b`).test(t));
   const hide = /\b(hide|remove|turn off|disable)\b/.test(t);
   const over = t.match(/\b(?:over|near|around|above|in|to)\s+([a-z .'-]{2,})$/);
   const requestedLayers = explicitLayerChanges(t);
 
-  if (requestedLayers.length > 1) {
+  const distance = t.match(/^(?:what(?:'s| is)\s+(?:the\s+)?)?(?:(driving|road|walking|cycling|bicycle|flight)\s+)?distance\s+(?:between|from)\s+(.+?)\s+(?:and|to)\s+(.+)$/) ??
+    t.match(/^how far\s+(?:is\s+)?(?:it\s+)?(?:from\s+)?(.+?)\s+(?:from|to)\s+(.+)$/);
+  const envLayer = EVENT_LAYERS.find(layer => new RegExp("\\b" + layer.slice(0, layer.endsWith("s") ? -1 : undefined) + "s?\\b").test(t));
+  const weather = t.match(/\b(?:weather|forecast|rain|snow|temperature)\b.*?\b(?:in|near|for|at|over)\s+(.+?)(?:\s+(?:today|tomorrow|right now))?$/);
+  const satellitePass = t.match(/^(?:when (?:will|does)\s+)?(?:show\s+)?(?:the\s+)?(.+?)\s+(?:passes?|fly|be|will pass)\s+(?:over|near|above)\s+(.+)$/);
+  const details = t.match(/^(?:tell me about|what do you know about|details (?:for|about|of)|what are the details (?:for|about)|describe|what is)\s+(?:the\s+)?(?:(?:aircraft|flight|vessel|ship|satellite)\s+)?(.+)$/);
+  const metric = t.match(/^(?:how (?:fast|high) is|(?:speed|altitude|heading|position) of)\s+(?:the\s+)?(?:(?:aircraft|flight|vessel|ship|satellite)\s+)?(.+)$/);
+  if (distance) {
+    const modes: Record<string, string> = { driving: "car", road: "car", walking: "walking", cycling: "bicycle", bicycle: "bicycle",
+      flight: "airplane", car: "car", motorcycle: "motorcycle", train: "transit", transit: "transit", "public transit": "transit",
+      airplane: "airplane", ship: "ship", scooter: "scooter", foot: "walking" };
+    const [from, destination] = distance.slice(-2);
+    const travel = destination.match(/\s+(?:by|on)\s+(car|motorcycle|bicycle|walking|public transit|train|transit|airplane|ship|scooter|foot)$/);
+    const to = travel ? destination.slice(0, travel.index) : destination;
+    const mode = travel ? modes[travel[1]] : distance.length === 4 && distance[1] ? modes[distance[1]] : undefined;
+    await runTool("distance_between", { from, to, mode }, deps, out);
+  } else if (weather) {
+    await runTool("get_weather", { place: weather[1] }, deps, out);
+  } else if (/\bhow many\b.*\bsatellites\b/.test(t)) {
+    await runTool("globe_layers", { catalog: true, place: over?.[1].replace(/\s+(?:right now|currently|now)$/, "") }, deps, out);
+  } else if (!over && /\b(?:how many|count)\b.*\b(?:aircraft|planes|flights|vessels|ships)\b/.test(t)) {
+    await runTool("globe_layers", { summary: true }, deps, out);
+  } else if (satellitePass && /\b(iss|satellite|hubble|tiangong|starlink|passes?)\b/.test(t)) {
+    await runTool("satellite_passes", { query: satellitePass[1], place: satellitePass[2] }, deps, out);
+  } else if (/\b(?:environmental|environment) layers?\b/.test(t) || envLayer && /^(?:what (?:is|are)|explain)\b/.test(t) && !over) {
+    await runTool("globe_layers", { layer: envLayer }, deps, out);
+  } else if (envLayer && envLayer !== "weather" && !requestedLayers.length && !hide) {
+    await runTool("search_intelligence", { layer: envLayer, place: over?.[1], source: /\b(?:firms|hotspots?|heat detections)\b/.test(t) ? "NASA FIRMS" : undefined }, deps, out);
+  } else if (/\b(?:provider health|feed status|data sources)\b/.test(t)) {
+    const category = /\b(?:ship|ships|vessel|vessels|maritime)\b/.test(t) ? "maritime" :
+      /\b(?:aircraft|aviation|opensky|airlabs)\b/.test(t) ? "aircraft" : undefined;
+    await runTool("provider_health", { category }, deps, out);
+  } else if (details || metric || /\b(?:this|selected|that) (?:aircraft|plane|flight|ship|vessel|satellite)\b/.test(t)) {
+    const query = (details ?? metric)?.[1];
+    await runTool("entity_details", { query: query && !/^(?:this|that|selected)\b/.test(query) ? query : undefined }, deps, out);
+  } else if (requestedLayers.length > 1) {
     for (const { layer, visible } of requestedLayers) await runTool("set_layer", { layer, visible }, deps, out);
   } else if (layerWord && over && /\b(how many|count)\b/.test(t) && ["aircraft", "ships"].includes(LAYER_ALIASES[layerWord])) {
     await runTool("count_in_region", { layer: LAYER_ALIASES[layerWord], place: over[1].trim() }, deps, out);
@@ -814,14 +982,18 @@ async function runRules(text: string, deps: AgentDeps): Promise<AgentResult> {
     await runTool("find_entity", { query: q }, deps, out);
   } else if (/\b(clear|deselect|stop tracking|reset)\b/.test(t)) {
     await runTool("clear_selection", {}, deps, out);
+  } else if (/^[\w :.-]{2,100}$/.test(t) && (trackedMatches(t, deps).length || findEntity(deps.satellites(), t).length)) {
+    await runTool("find_entity", { query: t }, deps, out);
+    await runTool("entity_details", { query: t }, deps, out);
   }
 
   return {
     reply:
-      out.notes.join(" ") ||
-      'Try: "show flights over Mumbai", "where is the ISS", "hide ships", or "fly to Tokyo".',
+      out.evidence?.reply || out.notes.join(" ") ||
+      'Try asking for the distance from Mumbai to Pune, details about a selected aircraft or ship, ISS passes, or recent earthquakes.',
     actions: out.actions,
     engine: "rules",
+    ...(out.evidence ? { tools: [out.evidence.tool], answerMode: "tool_evidence" as const } : {}),
   };
 }
 

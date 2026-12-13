@@ -232,6 +232,10 @@ h3 {
   border: 1px solid var(--line);
   font-size: 13px;
 }
+.ge-reply p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .ge-command {
   position: static;
   display: flex;

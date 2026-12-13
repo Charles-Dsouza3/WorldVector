@@ -5,6 +5,7 @@ import type { Entity } from "./types.js";
 type Flight = {
   hex?: string; lat?: number; lng?: number; dir?: number; alt?: number; speed?: number;
   flight_icao?: string; flight_iata?: string; aircraft_icao?: string; status?: string; updated?: number;
+  reg_number?: string; dep_iata?: string; dep_icao?: string; arr_iata?: string; arr_icao?: string;
 };
 
 export const AIRLABS_SOURCE = "AirLabs";
@@ -37,7 +38,9 @@ export async function fetchAirLabs(key: string, maxCacheMs: number) {
       heading: Number(flight.dir) || 0, speed: Math.max(0, Number(flight.speed) || 0) / 3.6,
       meta: { source: AIRLABS_SOURCE, snapshotExpiresAt: expiresAt, snapshotFetchedAt: fetchedAt,
         timestampBasis: hasReportTime ? "provider report" : "snapshot fetch",
-        aircraftType: flight.aircraft_icao ?? null, icao24: hex ?? null },
+        aircraftType: flight.aircraft_icao ?? null, icao24: hex ?? null, registration: flight.reg_number ?? null,
+        flightIata: flight.flight_iata ?? null, flightIcao: flight.flight_icao ?? null,
+        departure: flight.dep_iata ?? flight.dep_icao ?? null, arrival: flight.arr_iata ?? flight.arr_icao ?? null },
     }];
   }));
   if (!rows.length) throw new AirLabsResponseError("AirLabs returned no usable aircraft positions");

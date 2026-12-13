@@ -24,16 +24,20 @@ function position(o: Orbit, ts: number) {
   const gmst = gstime(date);
   const geo = eciToGeodetic(pv.position, gmst);
   if (![geo.latitude, geo.longitude, geo.height].every(Number.isFinite)) return;
-  return { lat: degreesLat(geo.latitude), lon: degreesLong(geo.longitude), heightKm: geo.height, ts };
+  const speedKmh = pv.velocity && typeof pv.velocity === "object"
+    ? Math.hypot(pv.velocity.x, pv.velocity.y, pv.velocity.z) * 3600 : undefined;
+  return { lat: degreesLat(geo.latitude), lon: degreesLong(geo.longitude), heightKm: geo.height, speedKmh, ts };
 }
 
 function describe(o: Orbit) {
   return { id: o.id, name: o.name, group: o.group, epoch: o.epoch, ageHours: o.ageHours, periodMinutes: o.periodMinutes,
-    source: o.source, freshness: "prediction", stale: o.ageHours > 72 };
+    source: o.source, inclinationDegrees: o.record.inclo * 180 / Math.PI, eccentricity: o.record.ecco,
+    freshness: "prediction", stale: o.ageHours > 72 };
 }
 
 export function satelliteQuery(query: string) {
   const normalized = query.trim().toLowerCase().replace(/^sat:/, "");
+  if (["iss", "international space station", "iss (zarya)"].includes(normalized)) return "25544";
   if (["hubble", "hubble space telescope", "hst"].includes(normalized)) return "20580";
   if (["tiangong", "tiangong space station", "tianhe"].includes(normalized)) return "48274";
   return normalized;

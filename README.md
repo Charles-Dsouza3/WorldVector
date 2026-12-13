@@ -49,6 +49,10 @@ Open `http://localhost:3000`. Public data loads when upstream providers are reac
 | Open-Meteo | On-demand model weather at requested positions rounded to one decimal degree. There is no global weather grid or official warning feed in this release. |
 | Valhalla | Road routes and available alternatives. The public default endpoint is suitable for development. Raster map attribution is shown on the Leaflet map. |
 
+## Ask the globe
+
+Try “Tell me about the selected aircraft,” “Details for vessel MMSI 123456789,” “When will the ISS pass over Mumbai?”, “Recent earthquakes near Tokyo,” or “How far is Navi Mumbai from Kolkata?”. Distances default to straight-line distance. Ask for driving or another travel mode to use the route planner. Open Waters vessel details come from reports in the browser’s loaded map tiles, so zoom to the ship or select it first.
+
 ## Architecture and operations
 
 ```mermaid
