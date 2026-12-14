@@ -394,6 +394,7 @@ export default function WorldVector() {
           body: JSON.stringify({
             text,
             selectedId: selected?.id,
+            selectedEventId: event?.id,
             viewportVessels: openWatersRows.current.filter(row => {
               if (Number(row.meta?.expiresAt) <= Date.now()) return false;
               const name = row.name.trim().toLowerCase();
@@ -414,7 +415,7 @@ export default function WorldVector() {
         setBusy(false);
       }
     },
-    [applyActions, demo, selected?.id, setLayer, token],
+    [applyActions, demo, event?.id, selected?.id, setLayer, token],
   );
 
   const calculateRoute = async (event: FormEvent) => {

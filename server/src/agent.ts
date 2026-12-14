@@ -8,6 +8,7 @@ import { calculateRoadRoute, isTravelMode } from "./routing.js";
 import type { SourceStatus } from "./types.js";
 import type { Entity } from "./types.js";
 import { KPLER_SOURCE } from "./ships.js";
+import { FINDABLE_FIELDS, parseFieldQuestion, TRACKING_FIELDS, type TrackingField } from "./tracking-fields.js";
 
 /** Actions the browser executes on the globe. The server only decides + resolves. */
 export type Action =
@@ -30,6 +31,7 @@ export interface AgentDeps {
   entities: () => Entity[];
   satellites: () => { id: string; name: string }[];
   selectedId?: string;
+  selectedEventId?: string;
   viewportVessels?: Entity[];
   groqKey?: string;
   intel?: Intelligence;
@@ -151,6 +153,83 @@ function providerSnapshot(sources?: Record<string, SourceStatus>) {
     [name, { ...status, lastUpdateUtc: lastUpdate === null ? null : new Date(lastUpdate).toISOString() }]));
 }
 
+function answerTrackingField(args: Record<string, unknown>, deps: AgentDeps, out: ToolOutput) {
+  const field = args.field as TrackingField;
+  const info = TRACKING_FIELDS[field];
+  if (!info) return withEvidence(out, "tracking_field", "I couldn’t identify that WorldVector field.", { error: "Unknown tracking field" });
+  const query = args.define === true ? undefined : String(args.query ?? deps.selectedId ?? deps.selectedEventId ?? "")
+    .trim().replace(/^the\s+/i, "");
+  if (!query) return withEvidence(out, "tracking_field", info.label + " — " + info.definition, { field, definition: info.definition });
+
+  const fmt = (n: number | undefined, unit: string, digits = 1) =>
+    typeof n === "number" && Number.isFinite(n) ? n.toFixed(digits) + unit : undefined;
+  const coordinates = (point: { lat: number; lon: number }) => point.lat.toFixed(3) + ", " + point.lon.toFixed(3);
+  const event = deps.intel?.events().find(row => row.id === query);
+  const matches = event ? [] : trackedMatches(query, deps);
+  if (matches.length > 1) return withEvidence(out, "tracking_field", "Which one? " +
+    matches.map(row => row.name + " (" + row.id + ")").join(", ") + ".", { field, matches: matches.map(({ id, name }) => ({ id, name })) });
+
+  let label: string;
+  let source: string;
+  let values: Partial<Record<TrackingField, string | number | null>>;
+  const entity = matches[0];
+  if (event) {
+    label = event.name;
+    source = event.source;
+    values = {
+      source, position: coordinates(event), timestamp: new Date(event.ts).toISOString(), freshness: event.freshness,
+      magnitude: event.details?.magnitude, depth: fmt(Number(event.details?.depthKm), " km"),
+      confidence: event.details?.confidence, alertLevel: event.details?.alertLevel, category: event.details?.category,
+      temperature: fmt(Number(event.details?.temperature_2m), " °C"),
+      precipitation: fmt(Number(event.details?.precipitation), " mm"),
+    };
+  } else if (entity) {
+    label = entity.name;
+    const meta = entity.meta;
+    source = String(meta?.source ?? "Tracking feed");
+    const { id, type } = entity;
+    const reportTime = meta?.timestampBasis !== "snapshot fetch" ? new Date(entity.ts).toISOString() : undefined;
+    values = {
+      source, position: coordinates(entity), timestamp: reportTime,
+      icao24: type === "aircraft" && /^ac:[a-f0-9]{6}$/i.test(id) ? id.slice(3).toUpperCase() : undefined,
+      mmsi: type === "ship" && /^sh:\d{9}$/.test(id) ? id.slice(3) : undefined,
+      callsign: type === "aircraft" ? meta?.flightIcao ?? meta?.flightIata ??
+        (/^[A-Z]{2,3}\d+[A-Z]?$/i.test(entity.name) ? entity.name : undefined) : meta?.callsign,
+      registration: meta?.registration, aircraftType: meta?.aircraftType, vesselType: meta?.vesselType,
+      imo: meta?.imo, squawk: meta?.squawk, category: meta?.category,
+      altitude: type === "aircraft" && entity.alt !== 0 ? fmt(entity.alt / 0.3048, " ft", 0) : undefined,
+      heading: fmt(entity.heading, "°", 0), speed: fmt(entity.speed * 3.6, " km/h"),
+      verticalRate: fmt(typeof meta?.verticalRate === "number" ? meta.verticalRate : undefined, " m/s"),
+      departure: meta?.departure, arrival: meta?.arrival ?? meta?.destination,
+      freshness: meta?.snapshotFetchedAt === undefined ? "Position report" : "Cached aircraft snapshot",
+    };
+  } else {
+    const satellite = searchOrbits(query, 5);
+    const exact = satellite.find(row => row.id === "sat:" + satelliteQuery(query) || row.name.toLowerCase() === query.toLowerCase());
+    const row = exact ?? (satellite.length === 1 ? satellite[0] : undefined);
+    if (!row) return withEvidence(out, "tracking_field", satellite.length > 1
+      ? "Which satellite? " + satellite.map(item => item.name + " (" + item.id.slice(4) + ")").join(", ") + "."
+      : 'No available WorldVector record matched "' + query + '". ' + info.label + " — " + info.definition,
+      { field, query, error: satellite.length > 1 ? "Multiple matches" : "No matching record" });
+    label = row.name;
+    source = row.source;
+    const position = row.position;
+    values = {
+      norad: row.id.slice(4), epoch: new Date(row.epoch).toISOString(), age: fmt(row.ageHours, " hours"),
+      period: fmt(row.periodMinutes, " minutes"), inclination: fmt(row.inclinationDegrees, "°"),
+      eccentricity: fmt(row.eccentricity, "", 5), group: row.group, source, freshness: "Propagated orbital estimate",
+      position: position ? coordinates(position) : undefined, timestamp: position ? new Date(position.ts).toISOString() : undefined,
+      altitude: fmt(position?.heightKm, " km"), speed: fmt(position?.speedKmh, " km/h", 0),
+    };
+  }
+  const value = values[field];
+  const result = value === undefined || value === null || value === ""
+    ? "WorldVector has no " + info.label + " value for " + label + " in the available " + source + " data."
+    : label + " · " + info.label + " — " + value + (field === "source" ? "" : " (" + source + ").");
+  return withEvidence(out, "tracking_field", result + "\n" + info.definition,
+    { field, entity: label, value: value ?? null, source, definition: info.definition });
+}
+
 async function runTool(
   name: string,
   args: Record<string, unknown>,
@@ -158,6 +237,7 @@ async function runTool(
   out: ToolOutput,
 ): Promise<string> {
   switch (name) {
+    case "tracking_field": return answerTrackingField(args, deps, out);
     case "fly_to": {
       const place = String(args.place ?? "");
       const g = await geocode(place);
@@ -702,6 +782,8 @@ const TOOLS = [
     { query: string }, ["query"]),
   tool("track_history", "Retrieve an aircraft or vessel trail using the exact ac: or sh: ID.",
     { id: string, hours: number(0.1, 168) }, ["id"]),
+  tool("tracking_field", "Explain a WorldVector field or get its exact value for an aircraft, vessel, satellite or event. Omit query for the selected record. Use define=true for a definition only.",
+    { field: { type: "string", enum: FINDABLE_FIELDS }, query: string, define: { type: "boolean" } }, ["field"]),
   tool("entity_details", "Describe a tracked aircraft or vessel by callsign, name, registration, ICAO24, MMSI or ID. Omit query for the currently selected object.", { query: string }),
   tool("globe_layers", "Explain WorldVector environmental layers and their providers. Set catalog=true to count the satellite catalog (pass place for a regional count) or summary=true for server snapshot totals across aircraft, ships and satellites.",
     { layer: { type: "string", enum: EVENT_LAYERS }, catalog: { type: "boolean" }, summary: { type: "boolean" }, place: string }),
@@ -745,6 +827,7 @@ Use tools for every factual claim about current tracked objects. Never estimate 
 - altitude/speed conditions -> filter_entities.
 - nearest tracked object to a place -> nearest_entity.
 - objects heading toward a place -> heading_toward. For unspecified "fast-moving aircraft", pass min_speed_knots=250 and make that threshold clear.
+- A specific field such as ICAO24, MMSI, NORAD ID, element epoch, or earthquake magnitude -> tracking_field. For a general definition use define=true. For the selected object omit query.
 - Aircraft or vessel details, including questions about the selected object -> entity_details. Use available source fields only. Browser-supplied Open Waters reports are limited to loaded map tiles and cannot establish worldwide counts.
 - Satellite location, altitude, orbital period or element age -> get_satellites. Pass predictions over a place -> satellite_passes. How many satellites are tracked -> globe_layers with catalog=true.
 - Questions about what an environmental layer shows -> globe_layers. Questions about actual earthquakes, wildfires, storms or disasters -> search_intelligence, including a place or time range when supplied. Weather and forecasts -> get_weather.
@@ -799,7 +882,7 @@ async function runLlm(text: string, deps: AgentDeps): Promise<AgentResult> {
   function evidenceResult(modelIssue?: ModelIssue): AgentResult | undefined {
     const evidence = out.evidence;
     if (!evidence || !used.every(tool => tool === evidence.tool || tool === "set_layer")) return;
-    if (deps.responseMode !== "tool_evidence" && !["filter_entities", "heading_toward", "distance_between", "entity_details", "satellite_passes"].includes(evidence.tool)) return;
+    if (deps.responseMode !== "tool_evidence" && !["filter_entities", "heading_toward", "distance_between", "entity_details", "satellite_passes", "tracking_field"].includes(evidence.tool)) return;
     return { reply: evidence.reply, actions: out.actions, engine: "llm", tools: used, answerMode: "tool_evidence", modelIssue, evaluation: evaluationInfo() };
   }
   // Real tool loop: the model receives tool results and may decide to call another tool.
@@ -1000,6 +1083,12 @@ async function runRules(text: string, deps: AgentDeps): Promise<AgentResult> {
 export async function handleCommand(text: string, deps: AgentDeps): Promise<AgentResult> {
   const clean = text.trim().slice(0, 600);
   if (!clean) return { reply: "I didn't hear anything.", actions: [], engine: "rules" };
+  const field = parseFieldQuestion(clean);
+  if (field && !deps.evaluation) {
+    const out: ToolOutput = { actions: [], notes: [] };
+    answerTrackingField(field, deps, out);
+    return { reply: out.evidence!.reply, actions: [], engine: "rules", tools: ["tracking_field"], answerMode: "tool_evidence" };
+  }
   if (deps.groqKey) {
     try {
       return await runLlm(clean, deps);

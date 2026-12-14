@@ -64,6 +64,11 @@ it("uses one AMSAT fetch for both unavailable CelesTrak groups and retains attri
   expect(cachedTles()).toEqual(catalog);
   expect(fetch).toHaveBeenCalledTimes(3);
   expect(fetch).toHaveBeenLastCalledWith("https://www.amsat.org/tle/current/nasabare.txt", expect.anything());
+
+  const deps = { entities: () => [], satellites: () => [{ id: "sat:25544", name: "ISS (ZARYA)" }],
+    groqModel: "fixture", selectedId: "sat:25544" };
+  expect((await handleCommand("What is the NORAD ID?", deps)).reply).toContain("25544");
+  expect((await handleCommand("What is Element epoch?", deps)).reply).toMatch(/2026-12-10T\d{2}:\d{2}:\d{2}/);
 });
 
 
@@ -540,6 +545,22 @@ it("combines selected aircraft details and browser vessel lookups with source at
   expect(vessel.reply).toMatch(/Ocean Pioneer.*Open Waters AIS.*browser viewport report/);
   expect(vessel.reply).toContain("MMSI: 123456789");
   expect((await handleCommand("How many ships are tracked?", deps)).reply).toContain("0 vessels");
+});
+
+it("defines tracking fields without Groq and returns only the requested available value", async () => {
+  const aircraft: Entity = { id: "ac:abc123", type: "aircraft", name: "AIC101", lat: 20, lon: 71, alt: 9000,
+    speed: 200, heading: 40, ts: Date.now(), meta: { source: "AirLabs" } };
+  const deps = { entities: () => [aircraft], satellites: () => [], groqModel: "fixture", groqKey: "fixture" };
+  const request = vi.fn();
+  vi.stubGlobal("fetch", request);
+  const standalone = await handleCommand("What is ICAO24?", deps);
+  expect(standalone.reply).toContain("six hexadecimal characters");
+  expect(standalone.reply).not.toContain("ABC123");
+  const selected = { ...deps, selectedId: aircraft.id };
+  expect((await handleCommand("What's its ICAO24?", selected)).reply).toContain("ABC123");
+  expect((await handleCommand("What is AIC101's squawk?", selected)).reply).toContain("no Squawk value");
+  expect((await handleCommand("What does ICAO24 mean?", selected)).reply).not.toContain("ABC123");
+  expect(request).not.toHaveBeenCalled();
 });
 
 it("explains environment layers and counts the available satellite catalog", async () => {

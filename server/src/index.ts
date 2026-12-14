@@ -248,6 +248,8 @@ app.post("/api/command", async (req, res) => {
       entities: () => intel.entities(), satellites: satelliteIndex, intel, sources: providerStatus,
       selectedId: typeof req.body?.selectedId === "string" && /^(ac|sh|sat):[a-z0-9:-]{1,70}$/i.test(req.body.selectedId)
         ? req.body.selectedId : undefined,
+      selectedEventId: typeof req.body?.selectedEventId === "string" && req.body.selectedEventId.length <= 160
+        ? req.body.selectedEventId : undefined,
       viewportVessels: commandVessels(req.body?.viewportVessels),
       groqKey: process.env.GROQ_API_KEY || undefined,
       groqModel: process.env.GROQ_MODEL ?? "openai/gpt-oss-120b",

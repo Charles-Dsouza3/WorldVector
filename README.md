@@ -51,7 +51,7 @@ Open `http://localhost:3000`. Public data loads when upstream providers are reac
 
 ## Ask the globe
 
-Try “Tell me about the selected aircraft,” “Details for vessel MMSI 123456789,” “When will the ISS pass over Mumbai?”, “Recent earthquakes near Tokyo,” or “How far is Navi Mumbai from Kolkata?”. Distances default to straight-line distance. Ask for driving or another travel mode to use the route planner. Open Waters vessel details come from reports in the browser’s loaded map tiles, so zoom to the ship or select it first.
+Try “Tell me about the selected aircraft,” “Details for vessel MMSI 123456789,” “When will the ISS pass over Mumbai?”, “Recent earthquakes near Tokyo,” or “How far is Navi Mumbai from Kolkata?”. For a quick definition, ask “What is ICAO24?”. Select an object to get its actual value, or ask “What is the NORAD ID of the ISS?”. You can also ask about MMSI, element epoch, speed, or an event’s magnitude or source. Distances default to straight-line distance. Ask for driving or another travel mode to use the route planner. Open Waters vessel details come from reports in the browser’s loaded map tiles, so zoom to the ship or select it first.
 
 ## Architecture and operations
 
